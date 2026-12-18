@@ -1,0 +1,1763 @@
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+#include "arena.hpp"
+#include "metal_bridge.h"
+#include "rdma_transport.h"
+#include "weights.hpp"
+
+namespace ergo {
+
+struct TopKEntry {
+    float logit;
+    uint32_t token_id;
+};
+
+struct LocalTopKOutput {
+    float max_logit;
+    float sum_exp;
+    uint32_t count;
+    uint32_t _pad;
+    TopKEntry entries[64];
+};
+
+struct SampleParams {
+    float temperature = 0.0f;
+    float top_p = 0.99f;
+    int top_k = 0;
+    uint64_t seed = 42;
+};
+
+struct TreeMask {
+    uint32_t pos[16];      // Logical sequence position (ctx_len + depth[b]) for RoPE & SWA window
+    uint32_t anc_mask[16]; // Bitmask of ancestor tree indices j <= b (always has bit 0 and bit b set)
+};
+
+struct EngineStats {
+    double load_s = 0.0;
+    double last_prefill_ms = 0.0;
+    double last_decode_ms = 0.0;
+    double last_rdma_ms = 0.0;
+    int last_cached_tokens = 0;
+    // Per-stage breakdown (populated when profile=true)
+    double prof_attn_gpu_ms = 0.0;
+    double prof_attn_hw_ms = 0.0;
+    double prof_attn_sub_ms = 0.0;
+    double prof_attn_enc_ms = 0.0;
+    double prof_attn_rdma_ms = 0.0;
+    double prof_moe_gpu_ms = 0.0;
+    double prof_moe_hw_ms = 0.0;
+    double prof_moe_sub_ms = 0.0;
+    double prof_moe_enc_ms = 0.0;
+    double prof_moe_rdma_ms = 0.0;
+    double prof_lmhead_ms = 0.0;
+    double prof_topk_ms = 0.0;
+};
+
+struct EngineConfig {
+    int max_ctx = 65536;          // Global KV cache capacity (65536 = 2.0 GiB/Mac BF16)
+    int swa_ring_cap = 2048;      // SWA ring capacity (>= 512; 2048 = 192 MiB/Mac, preserves prefix cache!)
+    int chunk_size = 2048;        // Prefill chunk size (2048 1-pass + 4-rail RDMA -> ~1.2s/bank < 1.8s IOGPU timer!)
+    int moe_prefill_min = 161;    // Crossover from grouped verify -> NAX BM=32 MoE prefill
+    int pipe_prefill_min = 99999; // 1-pass + 4-rail RDMA reads 288GB MXFP4 experts ONCE (beats 2-pass!)
+    int max_decode_batch = 16;    // Max batch size for verify / small decode
+    bool enable_prefix_cache = true;
+    bool capture_aux = false;     // Capture target_layer_ids [1,16,31,46,61] for DSpark!
+    bool profile = false;         // Per-stage GPU/RDMA millisecond breakdown
+    int ep_rep = 0;               // Move 2: hot peer experts replicated per Mac (0=off, 16=+34.9 GiB/Mac)
+    std::string hot_experts_path = "configs/hot_experts_ergo.json";
+};
+
+class ErgoEngine {
+public:
+    static constexpr int NUM_AUX_LAYERS = 5;
+    static constexpr int AUX_LAYER_IDS[NUM_AUX_LAYERS] = {1, 16, 31, 46, 61};
+
+    ErgoEngine() = default;
+    ~ErgoEngine() { destroy(); }
+
+    bool init(const std::string& metallib_path,
+              const std::string& model_dir,
+              int rank, int world_size,
+              RdmaContext* rdma,
+              const EngineConfig& ecfg) {
+        ecfg_ = ecfg;
+        rank_ = rank;
+        world_size_ = world_size;
+        rdma_ = rdma;
+
+        ctx_ = mm_init(metallib_path.c_str());
+        if (!ctx_) return false;
+
+        // Create compute pipelines
+        auto mk = [&](const char* name) -> MMPipeline* {
+            MMPipeline* p = mm_pipeline_create(ctx_, name);
+            if (!p) fprintf(stderr, "[engine] FATAL: missing Metal kernel '%s'\n", name);
+            return p;
+        };
+        pso_first_touch_        = mk("gpu_first_touch_pages");
+        pso_embed_first_norm_   = mk("embed_and_first_norm");
+        pso_first_norm_         = mk("first_norm_from_h_res");
+        pso_post_res_next_      = mk("post_norm_residual_next_norm");
+        pso_moe_fin_res_next_   = mk("moe_finalize_residual_next_norm");
+        pso_moe_fin_res_next_bf16_ = mk("moe_finalize_residual_next_norm_bf16");
+        pso_qk_rope_kv_         = mk("qk_norm_rope_kv_write");
+        pso_flash_dec_sk_       = mk("flash_decode_d128_splitk");
+        pso_flash_dec_gqa8_sk_  = mk("flash_decode_d128_gqa8_splitk");
+        pso_flash_dec_red_      = mk("flash_decode_d128_reduce");
+        pso_gemv_bf16_b1_       = mk("gemv_bf16_b1");
+        pso_gemv_bf16_f32_b1_   = mk("gemv_bf16_to_f32_b1");
+        pso_gemv_bf16_mb_       = mk("gemv_bf16_mb");
+        pso_gemv_bf16_f32_mb_   = mk("gemv_bf16_to_f32_mb");
+        pso_gemv_bf16_m8_2r_    = mk("gemv_bf16_m8_2r");
+        pso_gemv_bf16_f32_m8_2r_ = mk("gemv_bf16_to_f32_m8_2r");
+        pso_router_sk_          = mk("router_gemv_f32_splitk");
+        pso_router_topk_        = mk("router_topk_sigmoid_ep");
+        pso_router_balance_     = mk("router_ep_balance_assign");
+        pso_ep_buckets_         = mk("moe_build_ep_buckets");
+        pso_moe_up_b1_          = mk("moe_mxfp4_up_relu2_b1");
+        pso_moe_dn_b1_          = mk("moe_mxfp4_down_b1");
+        pso_moe_comb_b1_        = mk("moe_ep_rmsnorm_combine_b1");
+        pso_moe_ver_up_         = mk("moe_mxfp4_verify_up_relu2");
+        pso_moe_ver_dn_         = mk("moe_mxfp4_verify_down");
+        pso_moe_comb_mb_        = mk("moe_ep_rmsnorm_combine_mb");
+        pso_moe_comb_mb_bf16_   = mk("moe_ep_rmsnorm_combine_mb_bf16");
+        pso_topk_local_         = mk("topk_reduce_local");
+        pso_gemm_nax_           = mk("gemm_bf16_nax");
+        pso_gemm_f32_nax_       = mk("gemm_bf16_to_f32_nax");
+        pso_gemm_16x32_         = mk("gemm_bf16_nax_16x32");
+        pso_gemm_f32_16x32_     = mk("gemm_bf16_to_f32_nax_16x32");
+        pso_gemm_16x64_sk4_     = mk("gemm_bf16_nax_16x64_sk4");
+        pso_reduce_sk4_bf16_    = mk("reduce_sk4_f32_to_bf16");
+        pso_reduce_sk4_f32_     = mk("reduce_sk4_f32_to_f32");
+        pso_gemm_f32_16x64_     = mk("gemm_bf16_to_f32_nax_16x64");
+        pso_flash_prefill_      = mk("flash_prefill_gqa_d128_nax");
+        pso_moe_prefill_nax_    = mk("moe_prefill_mxfp4_nax");
+        pso_kv_compact_         = mk("kv_compact_winning_path");
+        pso_aux_compact_        = mk("aux_compact_winning_path");
+
+        if (!pso_first_touch_ || !pso_embed_first_norm_ || !pso_first_norm_ || !pso_moe_prefill_nax_ || !pso_flash_prefill_ ||
+            !pso_kv_compact_ || !pso_aux_compact_ || !pso_router_balance_ ||
+            !pso_flash_dec_gqa8_sk_ ||
+            !pso_gemv_bf16_m8_2r_ || !pso_gemv_bf16_f32_m8_2r_ ||
+            !pso_gemm_16x64_sk4_ || !pso_reduce_sk4_bf16_ || !pso_reduce_sk4_f32_ || !pso_gemm_f32_16x64_) {
+            return false;
+        }
+
+        // Load weights into 16 GiB slabs split across 2 residency banks (bank 0: L0..31 ~168 GiB,
+        // bank 1: L32..63 ~163 GiB) so every queue stays << 240 GiB (half of 480 GiB maxWired ->
+        // ZERO IOGPUCommandDescriptor::prepare() double-counting or FAILED To Free stalls!).
+        double t0 = now_s();
+        weight_arena_ = new MetalArena(ctx_, MetalArena::SLAB_SIZE, 0, /*per_slab_residency=*/false, /*split_banks=*/true);
+        if (!weights_.load_from_dir(model_dir, *weight_arena_, pso_first_touch_, rank_, world_size_,
+                                    8, ecfg_.ep_rep, ecfg_.hot_experts_path)) {
+            return false;
+        }
+        build_layer_slab_index();
+        stats_.load_s = now_s() - t0;
+        fprintf(stderr, "[engine] rank %d/%d: loaded weights (%.2f GiB in %zu slabs, %.2f GiB wired) in %.2f s (%.2f GiB/s)\n",
+                rank_, world_size_,
+                (double)weight_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
+                weight_arena_->num_slabs(),
+                (double)weight_arena_->total_slab_bytes() / (1024.0 * 1024.0 * 1024.0),
+                stats_.load_s,
+                ((double)weight_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0)) / std::max(stats_.load_s, 1e-3));
+
+        // Ensure SWA ring buffer never wraps inside a single 1-pass prefill chunk (+512 window + prefix margin)
+        int min_swa = ecfg_.chunk_size + weights_.cfg.local_attention_window + 512;
+        if (ecfg_.swa_ring_cap < min_swa) {
+            ecfg_.swa_ring_cap = (min_swa + 511) & ~511;
+        }
+        // Allocate KV caches + scratchpad in a tight arena (512 MiB slabs -> minimal wired slack!)
+        kv_arena_ = new MetalArena(ctx_, 512ull * 1024ull * 1024ull);
+        alloc_kv_and_scratch();
+        kv_arena_->commit_and_first_touch(pso_first_touch_);
+        // Populate KV pointer table AFTER first_touch (which zeroes page-start u64s!)
+        {
+            uint64_t* ptrs = (uint64_t*)s_kv_ptrs_.cpu_ptr;
+            for (int l = 0; l < weights_.cfg.num_hidden_layers; ++l) {
+                ptrs[2 * l]     = k_caches_[l].gpu_addr;
+                ptrs[2 * l + 1] = v_caches_[l].gpu_addr;
+            }
+        }
+
+        // Zero-copy wrap RDMA send/recv staging buffers as MTLBuffers (when world_size > 1)
+        if (rdma_) {
+            buf_rdma_send_ = mm_buf_wrap_nocopy(ctx_, rdma_send_buf(rdma_), rdma_slot_bytes(rdma_));
+            buf_rdma_recv_ = mm_buf_wrap_nocopy(ctx_, rdma_recv_buf(rdma_), rdma_slot_bytes(rdma_));
+            mm_residency_commit(ctx_);
+        }
+
+        at_ = mm_argtable_create(ctx_, 16);
+        return true;
+    }
+
+    void destroy() {
+        if (!ctx_) return;
+        mm_residency_release(ctx_);
+        if (at_) { mm_argtable_destroy(at_); at_ = nullptr; }
+        if (buf_rdma_send_) { mm_buf_free(ctx_, buf_rdma_send_); buf_rdma_send_ = nullptr; }
+        if (buf_rdma_recv_) { mm_buf_free(ctx_, buf_rdma_recv_); buf_rdma_recv_ = nullptr; }
+        delete kv_arena_; kv_arena_ = nullptr;
+        delete weight_arena_; weight_arena_ = nullptr;
+        // Destroy pipelines
+        MMPipeline** psos[] = {
+            &pso_first_touch_, &pso_embed_first_norm_, &pso_first_norm_, &pso_post_res_next_,
+            &pso_moe_fin_res_next_, &pso_moe_fin_res_next_bf16_,
+            &pso_qk_rope_kv_, &pso_flash_dec_sk_, &pso_flash_dec_gqa8_sk_, &pso_flash_dec_red_,
+            &pso_gemv_bf16_b1_, &pso_gemv_bf16_f32_b1_, &pso_gemv_bf16_mb_, &pso_gemv_bf16_f32_mb_,
+            &pso_gemv_bf16_m8_2r_, &pso_gemv_bf16_f32_m8_2r_,
+            &pso_router_sk_, &pso_router_topk_, &pso_router_balance_, &pso_ep_buckets_,
+            &pso_moe_up_b1_, &pso_moe_dn_b1_, &pso_moe_comb_b1_,
+            &pso_moe_ver_up_, &pso_moe_ver_dn_, &pso_moe_comb_mb_, &pso_moe_comb_mb_bf16_,
+            &pso_topk_local_, &pso_gemm_nax_, &pso_gemm_f32_nax_,
+            &pso_gemm_16x32_, &pso_gemm_f32_16x32_,
+            &pso_gemm_16x64_sk4_, &pso_reduce_sk4_bf16_, &pso_reduce_sk4_f32_, &pso_gemm_f32_16x64_,
+            &pso_flash_prefill_, &pso_moe_prefill_nax_,
+            &pso_kv_compact_, &pso_aux_compact_
+        };
+        for (auto** p : psos) { if (*p) { mm_pipeline_destroy(*p); *p = nullptr; } }
+        mm_destroy(ctx_);
+        ctx_ = nullptr;
+    }
+
+    const ErgoConfig& cfg() const { return weights_.cfg; }
+    const ModelWeights& weights() const { return weights_; }
+    const EngineStats& stats() const { return stats_; }
+    MMContext* metal_ctx() const { return ctx_; }
+    int rank() const { return rank_; }
+    int world_size() const { return world_size_; }
+    RdmaContext* rdma() const { return rdma_; }
+
+    void reset_cache() {
+        cached_tokens_.clear();
+    }
+
+    // Match incoming prompt tokens against the KV cache.
+    // Guarantees SWA-512 ring integrity: only reuses prefix if cached.size() - match <= swa_ring_cap - window.
+    int compute_prefix_match(const std::vector<uint32_t>& prompt) const {
+        if (!ecfg_.enable_prefix_cache || cached_tokens_.empty() || prompt.size() <= 1) return 0;
+        size_t max_m = std::min(cached_tokens_.size(), prompt.size() - 1);
+        size_t m = 0;
+        while (m < max_m && cached_tokens_[m] == prompt[m]) ++m;
+        if (m == 0) return 0;
+        int win = weights_.cfg.local_attention_window;
+        if (cached_tokens_.size() > (size_t)win) {
+            size_t tail_after_m = cached_tokens_.size() - m;
+            if (tail_after_m > (size_t)(ecfg_.swa_ring_cap - win)) {
+                return 0; // SWA ring buffer slots [m-512 .. m-1] were overwritten; recompute cleanly!
+            }
+        }
+        return (int)m;
+    }
+
+    // Forward a full prompt (chunked prefill with automatic prefix cache reuse),
+    // leaving logits for the LAST token ready on GPU, and returning the sampled next token!
+    uint32_t prefill_and_sample(const std::vector<uint32_t>& prompt, const SampleParams& sp, int* out_cached = nullptr) {
+        int match = compute_prefix_match(prompt);
+        if (out_cached) *out_cached = match;
+        stats_.last_cached_tokens = match;
+
+        // Truncate cached_tokens_ to match and append prompt[match..]
+        cached_tokens_.resize((size_t)match);
+        int rem = (int)prompt.size() - match;
+        int pos = match;
+
+        double t0 = now_s();
+        while (rem > 0) {
+            int chunk = std::min(rem, effective_chunk_size(pos));
+            bool need_logits = (rem == chunk);
+            forward_tokens(prompt.data() + pos, chunk, pos, need_logits ? 1 : 0);
+            for (int i = 0; i < chunk; ++i) cached_tokens_.push_back(prompt[pos + i]);
+            pos += chunk;
+            rem -= chunk;
+        }
+        uint32_t next_tok = sample_from_logits(1, sp)[0];
+        stats_.last_prefill_ms = (now_s() - t0) * 1000.0;
+        return next_tok;
+    }
+
+    // Single-token decode step (pos = cached_tokens_.size()), returns next token.
+    uint32_t decode_step_and_sample(uint32_t token_id, const SampleParams& sp) {
+        double t0 = now_s();
+        int pos = (int)cached_tokens_.size();
+        forward_tokens(&token_id, 1, pos, 1);
+        cached_tokens_.push_back(token_id);
+        uint32_t next_tok = sample_from_logits(1, sp)[0];
+        stats_.last_decode_ms = (now_s() - t0) * 1000.0;
+        return next_tok;
+    }
+
+    // Verify batch of B tokens (linear or tree-masked for B <= 16), returning logits [tail, V_local] on GPU
+    void forward_tokens(const uint32_t* token_ids, int B, int pos_offset, int logits_tail_count,
+                        const TreeMask* tree = nullptr) {
+        // Route large prefill chunks through cross-layer causal double-buffered pipeline
+        // (hides 100% of Attn + MoE RDMA behind opposite micro-batch GPU compute!)
+        if (!tree && B >= ecfg_.pipe_prefill_min && (world_size_ > 1 || B >= 192)) {
+            forward_prefill_pipelined(token_ids, B, pos_offset, logits_tail_count);
+            return;
+        }
+
+        const auto& c = weights_.cfg;
+        const uint32_t H = (uint32_t)c.hidden_size;
+        const uint32_t D = (uint32_t)c.head_dim;
+        const uint32_t HQ = (uint32_t)weights_.hq_local;
+        const uint32_t HK = (uint32_t)weights_.hk_local;
+        const uint32_t E = (uint32_t)c.num_experts;
+        const uint32_t Eh = (uint32_t)weights_.e_home;
+        const uint32_t El = (uint32_t)weights_.e_local;
+        const uint32_t K_top = (uint32_t)c.num_experts_per_tok;
+        const uint32_t Im = (uint32_t)c.moe_intermediate_size;
+        const uint32_t Is_loc = (uint32_t)(c.shared_intermediate_size / world_size_);
+        const uint32_t Id_loc = (uint32_t)(c.first_dense_intermediate_size / world_size_);
+        const uint32_t qkv_dim = (HQ + 2u * HK) * D;
+
+        // Upload token IDs
+        std::memcpy(s_tok_ids_.cpu_ptr, token_ids, (size_t)B * sizeof(uint32_t));
+        gather_embeddings_f32(token_ids, B, (float*)s_h_res_.cpu_ptr);
+        stats_.prof_attn_gpu_ms = stats_.prof_attn_hw_ms = stats_.prof_attn_sub_ms = stats_.prof_attn_enc_ms = stats_.prof_attn_rdma_ms = 0.0;
+        stats_.prof_moe_gpu_ms = stats_.prof_moe_hw_ms = stats_.prof_moe_sub_ms = stats_.prof_moe_enc_ms = stats_.prof_moe_rdma_ms = 0.0;
+        stats_.prof_lmhead_ms = stats_.prof_topk_ms = 0.0;
+        double t_mark = ecfg_.profile ? now_s() : 0.0;
+
+        // 1. TP=2 Vocab-Sharded FP32 Embedding Gather (100% bit-exact FP32, -4.0 GiB/Mac!) + Layer-0 attention_norm
+        gather_embeddings_f32(token_ids, B, (float*)s_h_res_.cpu_ptr);
+        mm_cmd_set_bank(ctx_, 0);
+        mm_cmd_begin(ctx_);
+        use_layer_slabs(0);
+        mm_enc_begin(ctx_);
+        {
+            struct { uint32_t B, H; float eps; uint32_t pad; } p{(uint32_t)B, H, c.rms_norm_eps, 0};
+            dispatch_1d(pso_first_norm_,
+                        {s_h_res_.gpu_addr, weights_.layers[0].attention_norm.gpu_addr, s_x_bf16_.gpu_addr},
+                        &p, sizeof(p), (uint32_t)B, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+
+        const bool use_nax_dense = (B >= 16);
+        const bool use_small_nax_dense = (B >= 7 && B < 16); // Move 1A: gemv_bf16_mb wins B=2..6; NAX 16x32 wins B=7..15!
+        const bool use_nax_moe = (B >= ecfg_.moe_prefill_min);
+
+        for (int lid = 0; lid < c.num_hidden_layers; ++lid) {
+            use_layer_slabs(lid);
+            const auto& lw = weights_.layers[lid];
+            const bool is_local = c.is_local_layer(lid);
+            const uint32_t kv_cap = is_local ? (uint32_t)ecfg_.swa_ring_cap : (uint32_t)ecfg_.max_ctx;
+
+            // --- ATTENTION SUBLAYER ---
+            // wqkv: [B, H] -> [B, qkv_dim]
+            encode_bf16_matmul(s_x_bf16_.gpu_addr, lw.wqkv.gpu_addr, s_qkv_.gpu_addr,
+                               B, (int)qkv_dim, (int)H, false, use_nax_dense, use_small_nax_dense);
+            mm_enc_barrier(ctx_);
+
+            // QK-norm + GPT-J RoPE (local) + KV cache write
+            {
+                struct {
+                    uint32_t B, HQ, HK, pos_offset, kv_cap, is_local;
+                    float rope_theta, eps;
+                    uint32_t is_tree, pad_t;
+                    uint32_t tree_pos[16];
+                } p{};
+                p.B = (uint32_t)B; p.HQ = HQ; p.HK = HK;
+                p.pos_offset = (uint32_t)pos_offset; p.kv_cap = kv_cap;
+                p.is_local = is_local ? 1u : 0u;
+                p.rope_theta = c.rope_theta; p.eps = c.rms_norm_eps;
+                if (tree) {
+                    p.is_tree = 1u;
+                    for (int i = 0; i < B && i < 16; ++i) p.tree_pos[i] = tree->pos[i];
+                }
+                dispatch_1d(pso_qk_rope_kv_,
+                            {s_qkv_.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr,
+                             s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr},
+                            &p, sizeof(p), HQ + HK, (uint32_t)B, 1, 32, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+
+            // Attention: NAX FlashPrefill for linear B >= 16, Split-K FlashDecode for B < 16 or tree
+            float attn_scale = (1.0f / std::sqrt((float)D)) * (is_local ? 1.0f : c.global_attention_scale);
+            if (!tree && B >= 16) {
+                struct {
+                    uint32_t B, HQ, HK, pos_offset, kv_cap, window_size, is_local;
+                    float scale;
+                } p{(uint32_t)B, HQ, HK, (uint32_t)pos_offset, kv_cap,
+                    (uint32_t)c.local_attention_window, is_local ? 1u : 0u, attn_scale};
+                dispatch_1d(pso_flash_prefill_,
+                            {s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr, s_attn_out_.gpu_addr},
+                            &p, sizeof(p), ((uint32_t)B + 31u) / 32u, HQ, 1, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+            } else {
+                uint32_t kv_len = (uint32_t)(pos_offset + B);
+                uint32_t eff_kv = is_local ? std::min(kv_len, (uint32_t)c.local_attention_window + (uint32_t)B) : kv_len;
+                uint32_t max_sp = (eff_kv > 4096u) ? 64u : 32u;
+                uint32_t num_splits = std::max(1u, std::min(max_sp, (eff_kv + 63u) / 64u));
+                struct {
+                    uint32_t B, HQ, HK, pos_offset, kv_cap, window_size, is_local, num_splits;
+                    float scale; uint32_t pad;
+                    uint32_t is_tree, pad2;
+                    uint32_t tree_pos[16];
+                    uint32_t tree_anc_mask[16];
+                } p{};
+                p.B = (uint32_t)B; p.HQ = HQ; p.HK = HK;
+                p.pos_offset = (uint32_t)pos_offset; p.kv_cap = kv_cap;
+                p.window_size = (uint32_t)c.local_attention_window;
+                p.is_local = is_local ? 1u : 0u;
+                p.num_splits = num_splits; p.scale = attn_scale;
+                if (tree) {
+                    p.is_tree = 1u;
+                    for (int i = 0; i < B && i < 16; ++i) {
+                        p.tree_pos[i] = tree->pos[i];
+                        p.tree_anc_mask[i] = tree->anc_mask[i];
+                    }
+                }
+                if (HQ == HK * 8u) {
+                    dispatch_1d(pso_flash_dec_gqa8_sk_,
+                                {s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr,
+                                 s_part_out_.gpu_addr, s_part_ml_.gpu_addr},
+                                &p, sizeof(p), HK, (uint32_t)B, num_splits, 256, 1, 1);
+                } else {
+                    dispatch_1d(pso_flash_dec_sk_,
+                                {s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr,
+                                 s_part_out_.gpu_addr, s_part_ml_.gpu_addr},
+                                &p, sizeof(p), HQ, (uint32_t)B, num_splits, 128, 1, 1);
+                }
+                mm_enc_barrier(ctx_);
+                dispatch_1d(pso_flash_dec_red_,
+                            {s_part_out_.gpu_addr, s_part_ml_.gpu_addr, s_attn_out_.gpu_addr},
+                            &p, sizeof(p), HQ, (uint32_t)B, 1, 32, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+
+            // wo projection -> directly into s_branch_bf16_ (or zero-copy RDMA send buf!)
+            uint64_t wo_dst_gpu = (world_size_ > 1 && (size_t)B * H * 2 <= rdma_slot_bytes(rdma_))
+                                      ? mm_buf_gpu_addr(buf_rdma_send_)
+                                      : s_branch_bf16_.gpu_addr;
+            encode_bf16_matmul(s_attn_out_.gpu_addr, lw.wo.gpu_addr, wo_dst_gpu,
+                               B, (int)H, (int)(HQ * D), false, use_nax_dense, use_small_nax_dense);
+
+            // RDMA AllReduce for Attention wo (BF16 sum)
+            uint64_t attn_reduced_gpu = wo_dst_gpu;
+            if (world_size_ > 1) {
+                mm_enc_end(ctx_);
+                double t_enc_done = ecfg_.profile ? now_s() : 0.0;
+                MMCommitTiming tm{};
+                mm_cmd_submit_and_wait(ctx_, ecfg_.profile ? &tm : nullptr);
+                if (ecfg_.profile) {
+                    double tn = now_s();
+                    stats_.prof_attn_gpu_ms += (tn - t_mark) * 1000.0;
+                    stats_.prof_attn_enc_ms += (t_enc_done - t_mark) * 1000.0;
+                    stats_.prof_attn_sub_ms += (double)tm.submit_ns * 1e-6;
+                    if (tm.gpu_end_ns > tm.gpu_start_ns) stats_.prof_attn_hw_ms += (double)(tm.gpu_end_ns - tm.gpu_start_ns) * 1e-6;
+                    t_mark = tn;
+                }
+
+                size_t cnt = (size_t)B * H;
+                int rrc = 0;
+                if (cnt * 2 <= rdma_slot_bytes(rdma_)) {
+                    rrc = rdma_allreduce_sum_bf16(rdma_, (const uint16_t*)rdma_send_buf(rdma_),
+                                                  (uint16_t*)rdma_recv_buf(rdma_), cnt);
+                    attn_reduced_gpu = mm_buf_gpu_addr(buf_rdma_recv_);
+                } else {
+                    rrc = rdma_allreduce_sum_bf16(rdma_, (const uint16_t*)s_branch_bf16_.cpu_ptr,
+                                                  (uint16_t*)s_branch_bf16_.cpu_ptr, cnt);
+                    attn_reduced_gpu = s_branch_bf16_.gpu_addr;
+                }
+                if (rrc != 0) {
+                    fprintf(stderr, "[engine] FATAL: rank %d attn RDMA failed at layer %d B=%d\n", rank_, lid, B);
+                    std::abort();
+                }
+                if (ecfg_.profile) { double tn = now_s(); stats_.prof_attn_rdma_ms += (tn - t_mark) * 1000.0; t_mark = tn; }
+
+                mm_cmd_begin(ctx_);
+                use_layer_slabs(lid);
+                mm_enc_begin(ctx_);
+            } else {
+                mm_enc_barrier(ctx_);
+            }
+
+            // Fused post_attention_norm + gated_residual + ffn_norm -> s_x_bf16_
+            {
+                struct { uint32_t B, H; float eps; uint32_t save_aux; } p{(uint32_t)B, H, c.rms_norm_eps, 0u};
+                dispatch_1d(pso_post_res_next_,
+                            {attn_reduced_gpu, s_h_res_.gpu_addr,
+                             lw.post_attention_norm.gpu_addr,
+                             lw.post_attn_branch_coeff.gpu_addr, lw.post_attn_res_coeff.gpu_addr,
+                             lw.ffn_norm.gpu_addr, s_x_bf16_.gpu_addr, s_aux_buf_.gpu_addr},
+                            &p, sizeof(p), (uint32_t)B, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+
+            // --- FFN SUBLAYER ---
+            uint64_t next_norm_gpu = (lid + 1 < c.num_hidden_layers)
+                                         ? weights_.layers[lid + 1].attention_norm.gpu_addr
+                                         : weights_.norm_weight.gpu_addr;
+            int aux_slot = -1;
+            if (ecfg_.capture_aux) {
+                for (int ai = 0; ai < NUM_AUX_LAYERS; ++ai) {
+                    if (AUX_LAYER_IDS[ai] == lid) { aux_slot = ai; break; }
+                }
+            }
+            uint64_t aux_dst_gpu = s_aux_buf_.gpu_addr;
+
+            if (!c.is_moe_layer(lid)) {
+                // Dense ReLU^2 FFN (Layer 0)
+                encode_bf16_matmul(s_x_bf16_.gpu_addr, lw.dense_up.gpu_addr, s_dense_mid_.gpu_addr,
+                                   B, (int)Id_loc, (int)H, /*relu2=*/true, use_nax_dense, use_small_nax_dense);
+                mm_enc_barrier(ctx_);
+
+                uint64_t dn_dst_gpu = (world_size_ > 1 && (size_t)B * H * 2 <= rdma_slot_bytes(rdma_))
+                                          ? mm_buf_gpu_addr(buf_rdma_send_)
+                                          : s_branch_bf16_.gpu_addr;
+                encode_bf16_matmul(s_dense_mid_.gpu_addr, lw.dense_down.gpu_addr, dn_dst_gpu,
+                                   B, (int)H, (int)Id_loc, false, use_nax_dense, use_small_nax_dense);
+
+                uint64_t ffn_reduced_gpu = dn_dst_gpu;
+                if (world_size_ > 1) {
+                    mm_enc_end(ctx_);
+                    mm_cmd_submit_and_wait(ctx_, nullptr);
+                    size_t cnt = (size_t)B * H;
+                    if (cnt * 2 <= rdma_slot_bytes(rdma_)) {
+                        rdma_allreduce_sum_bf16(rdma_, (const uint16_t*)rdma_send_buf(rdma_),
+                                                (uint16_t*)rdma_recv_buf(rdma_), cnt);
+                        ffn_reduced_gpu = mm_buf_gpu_addr(buf_rdma_recv_);
+                    } else {
+                        rdma_allreduce_sum_bf16(rdma_, (const uint16_t*)s_branch_bf16_.cpu_ptr,
+                                                (uint16_t*)s_branch_bf16_.cpu_ptr, cnt);
+                        ffn_reduced_gpu = s_branch_bf16_.gpu_addr;
+                    }
+                    mm_cmd_begin(ctx_);
+                    use_layer_slabs(lid);
+                    mm_enc_begin(ctx_);
+                } else {
+                    mm_enc_barrier(ctx_);
+                }
+
+                struct { uint32_t B, H; float eps; uint32_t save_aux; } p{
+                    (uint32_t)B, H, c.rms_norm_eps, (aux_slot >= 0) ? (uint32_t)(aux_slot + 1) : 0u};
+                dispatch_1d(pso_post_res_next_,
+                            {ffn_reduced_gpu, s_h_res_.gpu_addr,
+                             lw.post_ffn_norm.gpu_addr,
+                             lw.post_ffn_branch_coeff.gpu_addr, lw.post_ffn_res_coeff.gpu_addr,
+                             next_norm_gpu, s_x_bf16_.gpu_addr, aux_dst_gpu},
+                            &p, sizeof(p), (uint32_t)B, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            } else {
+                // --- MoE LAYER (EP=2 Routed MXFP4 + TP=2 Shared BF16) ---
+                // 1. Router logits [B, E] FP32
+                if (B <= 16) {
+                    struct { uint32_t M, N, K, flags; } p{(uint32_t)B, E, H, 0};
+                    dispatch_1d(pso_router_sk_,
+                                {s_x_bf16_.gpu_addr, lw.gate_kernel.gpu_addr, s_router_logits_.gpu_addr},
+                                &p, sizeof(p), E, (uint32_t)B, 1, 256, 1, 1);
+                } else {
+                    encode_bf16_to_f32_matmul(s_x_bf16_.gpu_addr, lw.gate_kernel.gpu_addr, s_router_logits_.gpu_addr,
+                                              B, (int)E, (int)H, use_nax_dense, use_small_nax_dense);
+                }
+                mm_enc_barrier(ctx_);
+
+                // 2. Top-8 sigmoid + DeepSeek bias + EP=2 filter (+ Move 2 zero-RDMA dynamic EP balance)
+                const bool use_bal = (weights_.ep_rep > 0 && world_size_ > 1 && B <= 64);
+                const uint32_t El_eff = use_bal ? El : Eh;
+                {
+                    struct {
+                        uint32_t B, E, top_k, expert_start, expert_end;
+                        float routed_scale;
+                        uint32_t use_balance, _pad_rb;
+                    } p{(uint32_t)B, E, K_top, (uint32_t)(rank_ * (int)Eh), (uint32_t)((rank_ + 1) * (int)Eh),
+                        c.moe_routed_scaling_factor, use_bal ? 1u : 0u, 0u};
+                    dispatch_1d(pso_router_topk_,
+                                {s_router_logits_.gpu_addr, lw.router_bias.gpu_addr,
+                                 s_local_eid_.gpu_addr, s_topk_w_.gpu_addr,
+                                 s_b1_eid_.gpu_addr, s_b1_w_.gpu_addr, s_b1_num_.gpu_addr},
+                                &p, sizeof(p), (uint32_t)B, 1, 1, 256, 1, 1);
+                    mm_enc_barrier(ctx_);
+                    if (use_bal) {
+                        struct { uint32_t B, E, top_k, rank; } pb{(uint32_t)B, E, K_top, (uint32_t)rank_};
+                        dispatch_1d(pso_router_balance_,
+                                    {s_local_eid_.gpu_addr, s_topk_w_.gpu_addr, lw.rep_map.gpu_addr,
+                                     s_b1_eid_.gpu_addr, s_b1_w_.gpu_addr, s_b1_num_.gpu_addr},
+                                    &pb, sizeof(pb), 1, 1, 1, 256, 1, 1);
+                        mm_enc_barrier(ctx_);
+                    }
+                }
+
+                // Destination for stacked [routed_local, shared_partial]
+                // Prefill (B >= 64) uses BF16 AllReduce (14.35 GB/s vs 8.45 GB/s FP32, half the bytes!);
+                // Decode/Verify (B < 64) uses exact FP32 AllReduce.
+                const bool use_bf16_moe_rdma = (B >= 64);
+                size_t elem_bytes = use_bf16_moe_rdma ? 2u : 4u;
+                size_t pair_bytes = (size_t)B * H * elem_bytes * 2u;
+                bool use_zc_rdma = (world_size_ > 1 && pair_bytes <= rdma_slot_bytes(rdma_));
+                uint64_t routed_dst_gpu = use_zc_rdma ? mm_buf_gpu_addr(buf_rdma_send_) : s_moe_pair_f32_.gpu_addr;
+                uint64_t shared_dst_gpu = routed_dst_gpu + (uint64_t)B * H * elem_bytes;
+
+                // 3. Routed experts
+                if (B == 1) {
+                    struct { uint32_t B, N, K, top_k, n_local, pad; } p_up{1u, Im, H, K_top, El_eff, 0u};
+                    dispatch_1d(pso_moe_up_b1_,
+                                {s_x_bf16_.gpu_addr, s_b1_eid_.gpu_addr, s_b1_num_.gpu_addr,
+                                 lw.up_proj.gpu_addr, lw.up_proj_scale.gpu_addr, s_moe_mid_.gpu_addr},
+                                &p_up, sizeof(p_up), (Im + 3u) / 4u, K_top, 1, 64, 1, 1);
+                    mm_enc_barrier(ctx_);
+
+                    struct { uint32_t B, N, K, top_k, n_local, pad; } p_dn{1u, H, Im, K_top, El_eff, 0u};
+                    dispatch_1d(pso_moe_dn_b1_,
+                                {s_moe_mid_.gpu_addr, s_b1_eid_.gpu_addr, s_b1_num_.gpu_addr,
+                                 lw.down_proj.gpu_addr, lw.down_proj_scale.gpu_addr, s_moe_out_.gpu_addr},
+                                &p_dn, sizeof(p_dn), (H + 3u) / 4u, K_top, 1, 64, 1, 1);
+                    mm_enc_barrier(ctx_);
+
+                    struct { uint32_t B, H, top_k; float eps; } p_cb{1u, H, K_top, c.rms_norm_eps};
+                    dispatch_1d(pso_moe_comb_b1_,
+                                {s_moe_out_.gpu_addr, lw.expert_output_norm_scale.gpu_addr,
+                                 s_b1_eid_.gpu_addr, s_b1_w_.gpu_addr, s_b1_num_.gpu_addr, routed_dst_gpu},
+                                &p_cb, sizeof(p_cb), 1, 1, 1, 256, 1, 1);
+                } else {
+                    // Parallel atomic EP bucket + flat 64-token work-tile builder on GPU
+                    uint32_t up_gx = use_nax_moe ? ((Im + 63u) / 64u) : ((Im + 3u) / 4u);
+                    uint32_t dn_gx = use_nax_moe ? ((H + 63u) / 64u) : ((H + 3u) / 4u);
+                    struct { uint32_t total_routes, n_local, up_gx, dn_gx; } pb{
+                        (uint32_t)B * K_top, El_eff, up_gx, dn_gx};
+                    dispatch_1d(pso_ep_buckets_,
+                                {s_local_eid_.gpu_addr, s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                                 s_ep_work_tiles_.gpu_addr, s_indirect_up_.gpu_addr, s_indirect_dn_.gpu_addr},
+                                &pb, sizeof(pb), 1, 1, 1, 256, 1, 1);
+                    mm_enc_barrier(ctx_);
+
+                    if (use_nax_moe) {
+                        struct { uint32_t B, N, K, top_k, n_local, flags; } p_up{(uint32_t)B, Im, H, K_top, El_eff, 1u};
+                        dispatch_indirect(pso_moe_prefill_nax_,
+                                          {s_x_bf16_.gpu_addr, s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                                           s_ep_work_tiles_.gpu_addr, lw.up_proj.gpu_addr, lw.up_proj_scale.gpu_addr,
+                                           s_moe_mid_.gpu_addr},
+                                          &p_up, sizeof(p_up), s_indirect_up_.gpu_addr, 128, 1, 1);
+                        mm_enc_barrier(ctx_);
+
+                        struct { uint32_t B, N, K, top_k, n_local, flags; } p_dn{(uint32_t)B, H, Im, K_top, El_eff, 0u};
+                        dispatch_indirect(pso_moe_prefill_nax_,
+                                          {s_moe_mid_.gpu_addr, s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                                           s_ep_work_tiles_.gpu_addr, lw.down_proj.gpu_addr, lw.down_proj_scale.gpu_addr,
+                                           s_moe_out_.gpu_addr},
+                                          &p_dn, sizeof(p_dn), s_indirect_dn_.gpu_addr, 128, 1, 1);
+                        mm_enc_barrier(ctx_);
+                    } else {
+                        struct { uint32_t B, N, K, top_k, n_local, pad; } p_up{(uint32_t)B, Im, H, K_top, El_eff, 0u};
+                        dispatch_indirect(pso_moe_ver_up_,
+                                          {s_x_bf16_.gpu_addr, s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                                           s_ep_work_tiles_.gpu_addr, lw.up_proj.gpu_addr, lw.up_proj_scale.gpu_addr,
+                                           s_moe_mid_.gpu_addr},
+                                          &p_up, sizeof(p_up), s_indirect_up_.gpu_addr, 64, 1, 1);
+                        mm_enc_barrier(ctx_);
+
+                        struct { uint32_t B, N, K, top_k, n_local, pad; } p_dn{(uint32_t)B, H, Im, K_top, El_eff, 0u};
+                        dispatch_indirect(pso_moe_ver_dn_,
+                                          {s_moe_mid_.gpu_addr, s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                                           s_ep_work_tiles_.gpu_addr, lw.down_proj.gpu_addr, lw.down_proj_scale.gpu_addr,
+                                           s_moe_out_.gpu_addr},
+                                          &p_dn, sizeof(p_dn), s_indirect_dn_.gpu_addr, 64, 1, 1);
+                        mm_enc_barrier(ctx_);
+                    }
+
+                    struct { uint32_t B, H, top_k; float eps; } p_cb{(uint32_t)B, H, K_top, c.rms_norm_eps};
+                    dispatch_1d(use_bf16_moe_rdma ? pso_moe_comb_mb_bf16_ : pso_moe_comb_mb_,
+                                {s_moe_out_.gpu_addr, lw.expert_output_norm_scale.gpu_addr,
+                                 s_local_eid_.gpu_addr, s_topk_w_.gpu_addr, routed_dst_gpu},
+                                &p_cb, sizeof(p_cb), (uint32_t)B, 1, 1, 256, 1, 1);
+                }
+
+                // 4. Shared expert (TP=2: shared_up + ReLU^2 -> shared_down into shared_dst_gpu)
+                encode_bf16_matmul(s_x_bf16_.gpu_addr, lw.shared_up.gpu_addr, s_sh_mid_.gpu_addr,
+                                   B, (int)Is_loc, (int)H, /*relu2=*/true, use_nax_dense, use_small_nax_dense);
+                mm_enc_barrier(ctx_);
+                if (use_bf16_moe_rdma) {
+                    encode_bf16_matmul(s_sh_mid_.gpu_addr, lw.shared_down.gpu_addr, shared_dst_gpu,
+                                       B, (int)H, (int)Is_loc, false, use_nax_dense, use_small_nax_dense);
+                } else {
+                    encode_bf16_to_f32_matmul(s_sh_mid_.gpu_addr, lw.shared_down.gpu_addr, shared_dst_gpu,
+                                              B, (int)H, (int)Is_loc, use_nax_dense, use_small_nax_dense);
+                }
+
+                // 5. SINGLE combined RDMA AllReduce for BOTH routed_local & shared_partial!
+                uint64_t routed_tot_gpu = routed_dst_gpu;
+                uint64_t shared_tot_gpu = shared_dst_gpu;
+                if (world_size_ > 1) {
+                    mm_enc_end(ctx_);
+                    double t_enc_done = ecfg_.profile ? now_s() : 0.0;
+                    MMCommitTiming tm{};
+                    mm_cmd_submit_and_wait(ctx_, ecfg_.profile ? &tm : nullptr);
+                    if (ecfg_.profile) {
+                        double tn = now_s();
+                        stats_.prof_moe_gpu_ms += (tn - t_mark) * 1000.0;
+                        stats_.prof_moe_enc_ms += (t_enc_done - t_mark) * 1000.0;
+                        stats_.prof_moe_sub_ms += (double)tm.submit_ns * 1e-6;
+                        if (tm.gpu_end_ns > tm.gpu_start_ns) stats_.prof_moe_hw_ms += (double)(tm.gpu_end_ns - tm.gpu_start_ns) * 1e-6;
+                        t_mark = tn;
+                    }
+
+                    if (moe_probe_on_) {
+                        const uint32_t* eids = (const uint32_t*)s_local_eid_.cpu_ptr;
+                        uint64_t m_lo = 0, m_hi = 0;
+                        int n_routes = B * (int)K_top;
+                        for (int r = 0; r < n_routes; ++r) {
+                            uint32_t le = eids[r];
+                            if (le < 64u) m_lo |= (1ull << le);
+                            else if (le < 128u) m_hi |= (1ull << (le - 64u));
+                        }
+                        moe_probe_samples_.push_back({(uint32_t)lid, (uint32_t)B, m_lo, m_hi});
+                    }
+
+                    size_t pair_elems = (size_t)B * H * 2u;
+                    int rrc = 0;
+                    if (use_bf16_moe_rdma) {
+                        if (use_zc_rdma) {
+                            rrc = rdma_allreduce_sum_bf16(rdma_, (const uint16_t*)rdma_send_buf(rdma_),
+                                                          (uint16_t*)rdma_recv_buf(rdma_), pair_elems);
+                            routed_tot_gpu = mm_buf_gpu_addr(buf_rdma_recv_);
+                            shared_tot_gpu = routed_tot_gpu + (uint64_t)B * H * 2ull;
+                        } else {
+                            rrc = rdma_allreduce_sum_bf16(rdma_, (const uint16_t*)s_moe_pair_f32_.cpu_ptr,
+                                                          (uint16_t*)s_moe_pair_f32_.cpu_ptr, pair_elems);
+                            routed_tot_gpu = s_moe_pair_f32_.gpu_addr;
+                            shared_tot_gpu = routed_tot_gpu + (uint64_t)B * H * 2ull;
+                        }
+                    } else {
+                        if (use_zc_rdma) {
+                            rrc = rdma_allreduce_sum_f32(rdma_, (const float*)rdma_send_buf(rdma_),
+                                                         (float*)rdma_recv_buf(rdma_), pair_elems);
+                            routed_tot_gpu = mm_buf_gpu_addr(buf_rdma_recv_);
+                            shared_tot_gpu = routed_tot_gpu + (uint64_t)B * H * 4ull;
+                        } else {
+                            rrc = rdma_allreduce_sum_f32(rdma_, (const float*)s_moe_pair_f32_.cpu_ptr,
+                                                         (float*)s_moe_pair_f32_.cpu_ptr, pair_elems);
+                            routed_tot_gpu = s_moe_pair_f32_.gpu_addr;
+                            shared_tot_gpu = routed_tot_gpu + (uint64_t)B * H * 4ull;
+                        }
+                    }
+                    if (rrc != 0) {
+                        fprintf(stderr, "[engine] FATAL: rank %d moe RDMA failed at layer %d B=%d\n", rank_, lid, B);
+                        std::abort();
+                    }
+                    if (ecfg_.profile) { double tn = now_s(); stats_.prof_moe_rdma_ms += (tn - t_mark) * 1000.0; t_mark = tn; }
+
+                    mm_cmd_set_bank(ctx_, (lid + 1 >= split_layer_) ? 1 : 0);
+                    mm_cmd_begin(ctx_);
+                    use_layer_slabs(lid);
+                    if (lid + 1 == c.num_hidden_layers) mm_cmd_use_buf(ctx_, weights_.lm_head.buf);
+                    mm_enc_begin(ctx_);
+                } else {
+                    mm_enc_barrier(ctx_);
+                }
+
+                // 6. Fused shared_norm + (routed + shared) + post_ffn_norm + gated_residual + next_norm!
+                {
+                    struct { uint32_t B, H; float eps; uint32_t save_aux; } p{
+                        (uint32_t)B, H, c.rms_norm_eps, (aux_slot >= 0) ? (uint32_t)(aux_slot + 1) : 0u};
+                    dispatch_1d(use_bf16_moe_rdma ? pso_moe_fin_res_next_bf16_ : pso_moe_fin_res_next_,
+                                {routed_tot_gpu, shared_tot_gpu, lw.shared_output_norm_scale.gpu_addr,
+                                 s_h_res_.gpu_addr, lw.post_ffn_norm.gpu_addr,
+                                 lw.post_ffn_branch_coeff.gpu_addr, lw.post_ffn_res_coeff.gpu_addr,
+                                 next_norm_gpu, s_x_bf16_.gpu_addr, aux_dst_gpu},
+                                &p, sizeof(p), (uint32_t)B, 1, 1, 256, 1, 1);
+                    mm_enc_barrier(ctx_);
+                }
+            }
+        }
+
+        // 7. TP=2 Vocab-Sharded LM Head on the last `logits_tail_count` rows of s_x_bf16_!
+        if (logits_tail_count > 0) {
+            mm_cmd_use_buf(ctx_, weights_.lm_head.buf);
+            int start_row = B - logits_tail_count;
+            uint64_t x_tail_gpu = s_x_bf16_.gpu_addr + (uint64_t)start_row * H * 2ull;
+            int M = logits_tail_count;
+            int Vl = weights_.v_local;
+            encode_bf16_to_f32_matmul(x_tail_gpu, weights_.lm_head.gpu_addr, s_logits_local_.gpu_addr,
+                                      M, Vl, (int)H, (M >= 16), (M >= 9 && M < 16));
+            if (ecfg_.profile) {
+                mm_enc_end(ctx_);
+                mm_cmd_submit_and_wait(ctx_, nullptr);
+                double tn = now_s(); stats_.prof_lmhead_ms += (tn - t_mark) * 1000.0; t_mark = tn;
+                mm_cmd_begin(ctx_);
+                mm_enc_begin(ctx_);
+            } else {
+                mm_enc_barrier(ctx_);
+            }
+
+            struct { uint32_t M, V_local, vocab_offset, k_out; } p{
+                (uint32_t)M, (uint32_t)Vl, (uint32_t)(rank_ * Vl), 64u};
+            dispatch_1d(pso_topk_local_,
+                        {s_logits_local_.gpu_addr, s_topk_local_.gpu_addr},
+                        &p, sizeof(p), (uint32_t)M, 1, 1, 1024, 1, 1);
+        }
+
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+        if (ecfg_.profile && logits_tail_count > 0) {
+            stats_.prof_topk_ms += (now_s() - t_mark) * 1000.0;
+        }
+    }
+
+    // Exact global TP=2 sampling from s_topk_local_ (merges Rank 0 & Rank 1 top-64 + exact sum_exp!)
+    std::vector<uint32_t> sample_from_logits(int M, const SampleParams& sp) {
+        std::vector<LocalTopKOutput> loc(M);
+        std::memcpy(loc.data(), s_topk_local_.cpu_ptr, (size_t)M * sizeof(LocalTopKOutput));
+
+        std::vector<LocalTopKOutput> peer(M);
+        if (world_size_ > 1) {
+            rdma_exchange(rdma_, loc.data(), peer.data(), (size_t)M * sizeof(LocalTopKOutput));
+        }
+
+        std::vector<uint32_t> out(M, 0);
+        for (int m = 0; m < M; ++m) {
+            // Merge local + peer top-64 candidates (total <= 128)
+            std::vector<TopKEntry> cands;
+            cands.reserve(128);
+            for (uint32_t i = 0; i < loc[m].count; ++i) cands.push_back(loc[m].entries[i]);
+            if (world_size_ > 1) {
+                for (uint32_t i = 0; i < peer[m].count; ++i) cands.push_back(peer[m].entries[i]);
+            }
+            std::sort(cands.begin(), cands.end(), [](const TopKEntry& a, const TopKEntry& b) {
+                return (a.logit != b.logit) ? (a.logit > b.logit) : (a.token_id < b.token_id);
+            });
+
+            if (sp.temperature <= 0.0f) {
+                out[m] = cands[0].token_id;
+            } else {
+                // Global exact softmax over top candidates (both ranks share exact same rng seed!)
+                float gmax = cands[0].logit;
+                double inv_t = 1.0 / (double)sp.temperature;
+                double total_p = 0.0;
+                std::vector<double> probs(cands.size());
+                for (size_t i = 0; i < cands.size(); ++i) {
+                    probs[i] = std::exp(((double)cands[i].logit - (double)gmax) * inv_t);
+                    total_p += probs[i];
+                }
+                int limit = (sp.top_k > 0 && sp.top_k < (int)cands.size()) ? sp.top_k : (int)cands.size();
+                double sum_kept = 0.0;
+                int kept = 0;
+                for (int i = 0; i < limit; ++i) {
+                    sum_kept += probs[i] / total_p;
+                    kept = i + 1;
+                    if (sp.top_p < 1.0f && sum_kept >= (double)sp.top_p) break;
+                }
+                double norm = 0.0;
+                for (int i = 0; i < kept; ++i) norm += probs[i];
+                std::uniform_real_distribution<double> dist(0.0, norm);
+                double r = dist(rng_);
+                double acc = 0.0;
+                uint32_t picked = cands[0].token_id;
+                for (int i = 0; i < kept; ++i) {
+                    acc += probs[i];
+                    if (r <= acc) { picked = cands[i].token_id; break; }
+                }
+                out[m] = picked;
+            }
+        }
+        // Broadcast rank 0's sampled tokens so both ranks stay 100% in sync!
+        if (world_size_ > 1) {
+            rdma_broadcast(rdma_, out.data(), (size_t)M * sizeof(uint32_t), 0);
+        }
+        return out;
+    }
+
+    // Compact winning speculative tree path KV slots [pos_offset + win_idx[k]] -> [pos_offset + k]
+    // across all layers + compact s_aux_buf_ rows in a single GPU submit (no-op if already contiguous!).
+    void compact_tree_kv_and_aux(int pos_offset, const uint32_t* win_idx, int n_commit) {
+        if (n_commit <= 1) return;
+        bool need = false;
+        for (int k = 0; k < n_commit; ++k) {
+            if (win_idx[k] != (uint32_t)k) { need = true; break; }
+        }
+        if (!need) return;
+
+        const auto& c = weights_.cfg;
+        uint32_t mask_lo = 0, mask_hi = 0;
+        for (int l = 0; l < c.num_hidden_layers; ++l) {
+            if (c.is_local_layer(l)) {
+                if (l < 32) mask_lo |= (1u << l);
+                else mask_hi |= (1u << (l - 32));
+            }
+        }
+        mm_cmd_set_bank(ctx_, 2); // Only touches kv_arena_ (shared across all banks, ~24 GiB queue!)
+        mm_cmd_begin(ctx_);
+        mm_enc_begin(ctx_);
+        {
+            struct {
+                uint32_t num_layers, HK, pos_offset, n_commit, swa_cap, global_cap, local_mask_lo, local_mask_hi;
+                uint32_t win_idx[16];
+            } pk{};
+            pk.num_layers = (uint32_t)c.num_hidden_layers;
+            pk.HK = (uint32_t)weights_.hk_local;
+            pk.pos_offset = (uint32_t)pos_offset;
+            pk.n_commit = (uint32_t)n_commit;
+            pk.swa_cap = (uint32_t)ecfg_.swa_ring_cap;
+            pk.global_cap = (uint32_t)ecfg_.max_ctx;
+            pk.local_mask_lo = mask_lo;
+            pk.local_mask_hi = mask_hi;
+            for (int k = 0; k < n_commit && k < 16; ++k) pk.win_idx[k] = win_idx[k];
+            dispatch_1d(pso_kv_compact_, {s_kv_ptrs_.gpu_addr}, &pk, sizeof(pk),
+                        (uint32_t)c.num_hidden_layers, (uint32_t)weights_.hk_local, 1, 128, 1, 1);
+        }
+        if (ecfg_.capture_aux) {
+            struct {
+                uint32_t H, n_commit, p0, p1;
+                uint32_t win_idx[16];
+            } pa{};
+            pa.H = (uint32_t)c.hidden_size;
+            pa.n_commit = (uint32_t)n_commit;
+            for (int k = 0; k < n_commit && k < 16; ++k) pa.win_idx[k] = win_idx[k];
+            dispatch_1d(pso_aux_compact_, {s_aux_buf_.gpu_addr}, &pa, sizeof(pa),
+                        (uint32_t)NUM_AUX_LAYERS, 1, 1, 256, 1, 1);
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+    }
+
+    // Read local logits [M, V_local] (for unit tests & KLD verification)
+    const float* local_logits_ptr() const { return (const float*)s_logits_local_.cpu_ptr; }
+    const LocalTopKOutput* topk_local_ptr() const { return (const LocalTopKOutput*)s_topk_local_.cpu_ptr; }
+    uint64_t aux_concat_gpu() const { return s_aux_buf_.gpu_addr; }
+    const std::vector<uint32_t>& cached_tokens() const { return cached_tokens_; }
+    void truncate_prefix(int match) { cached_tokens_.resize((size_t)match); }
+    void append_cached_tokens(const uint32_t* toks, int n) {
+        for (int i = 0; i < n; ++i) cached_tokens_.push_back(toks[i]);
+    }
+    void set_last_prefill_stats(double ms, int cached) {
+        stats_.last_prefill_ms = ms;
+        stats_.last_cached_tokens = cached;
+    }
+    int chunk_size() const { return ecfg_.chunk_size; }
+    // Context-aware chunk size: keeps every bank burst strictly < 1.8s IOGPU idle-bank timer up to 64K!
+    int effective_chunk_size(int pos) const {
+        int c = ecfg_.chunk_size;
+        if (pos >= 32768 && c > 1536) return 1536;
+        if (pos >= 16384 && c > 2048) return 2048;
+        return c;
+    }
+    int max_ctx() const { return ecfg_.max_ctx; }
+    void seed_rng(uint64_t s) { rng_.seed(s); }
+    void set_profile(bool v) { ecfg_.profile = v; }
+
+    struct MoeProbeSample {
+        uint32_t lid;
+        uint32_t B;
+        uint64_t mask_lo;
+        uint64_t mask_hi;
+    };
+    void set_moe_probe(bool v) { moe_probe_on_ = v; moe_probe_samples_.clear(); }
+    const std::vector<MoeProbeSample>& moe_probe_samples() const { return moe_probe_samples_; }
+
+    // Unit-test helper: run one MoE layer's router (+ optional Move 2 balance) + MXFP4 experts + combine,
+    // returning routed_local[B, H] FP32 and active unique local expert count (no RDMA required!).
+    int run_moe_layer_local(int lid, int B, const uint16_t* x_bf16, std::vector<float>& routed_out) {
+        const auto& c = weights_.cfg;
+        const auto& lw = weights_.layers[lid];
+        const uint32_t H = (uint32_t)c.hidden_size;
+        const uint32_t E = (uint32_t)c.num_experts;
+        const uint32_t Eh = (uint32_t)weights_.e_home;
+        const uint32_t El = (uint32_t)weights_.e_local;
+        const uint32_t K_top = (uint32_t)c.num_experts_per_tok;
+        const uint32_t Im = (uint32_t)c.moe_intermediate_size;
+        const bool use_bal = (weights_.ep_rep > 0 && world_size_ > 1 && B <= 64);
+        const uint32_t El_eff = use_bal ? El : Eh;
+
+        std::memcpy(s_x_bf16_.cpu_ptr, x_bf16, (size_t)B * H * 2);
+        mm_cmd_set_bank(ctx_, (lid >= split_layer_) ? 1 : 0);
+        mm_cmd_begin(ctx_);
+        use_layer_slabs(lid);
+        mm_enc_begin(ctx_);
+
+        struct { uint32_t M, N, K, flags; } pr{(uint32_t)B, E, H, 0};
+        dispatch_1d(pso_router_sk_, {s_x_bf16_.gpu_addr, lw.gate_kernel.gpu_addr, s_router_logits_.gpu_addr},
+                    &pr, sizeof(pr), E, (uint32_t)B, 1, 256, 1, 1);
+        mm_enc_barrier(ctx_);
+
+        struct { uint32_t B, E, top_k, expert_start, expert_end; float routed_scale; uint32_t use_balance, _pad; } pt{
+            (uint32_t)B, E, K_top, (uint32_t)(rank_ * (int)Eh), (uint32_t)((rank_ + 1) * (int)Eh),
+            c.moe_routed_scaling_factor, use_bal ? 1u : 0u, 0u};
+        dispatch_1d(pso_router_topk_,
+                    {s_router_logits_.gpu_addr, lw.router_bias.gpu_addr, s_local_eid_.gpu_addr, s_topk_w_.gpu_addr,
+                     s_b1_eid_.gpu_addr, s_b1_w_.gpu_addr, s_b1_num_.gpu_addr},
+                    &pt, sizeof(pt), (uint32_t)B, 1, 1, 256, 1, 1);
+        mm_enc_barrier(ctx_);
+
+        if (use_bal) {
+            struct { uint32_t B, E, top_k, rank; } pbal{(uint32_t)B, E, K_top, (uint32_t)rank_};
+            dispatch_1d(pso_router_balance_,
+                        {s_local_eid_.gpu_addr, s_topk_w_.gpu_addr, lw.rep_map.gpu_addr,
+                         s_b1_eid_.gpu_addr, s_b1_w_.gpu_addr, s_b1_num_.gpu_addr},
+                        &pbal, sizeof(pbal), 1, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+
+        if (B == 1) {
+            struct { uint32_t B, N, K, top_k, n_local, pad; } p_up{1u, Im, H, K_top, El_eff, 0u};
+            dispatch_1d(pso_moe_up_b1_,
+                        {s_x_bf16_.gpu_addr, s_b1_eid_.gpu_addr, s_b1_num_.gpu_addr,
+                         lw.up_proj.gpu_addr, lw.up_proj_scale.gpu_addr, s_moe_mid_.gpu_addr},
+                        &p_up, sizeof(p_up), (Im + 3u) / 4u, K_top, 1, 64, 1, 1);
+            mm_enc_barrier(ctx_);
+            struct { uint32_t B, N, K, top_k, n_local, pad; } p_dn{1u, H, Im, K_top, El_eff, 0u};
+            dispatch_1d(pso_moe_dn_b1_,
+                        {s_moe_mid_.gpu_addr, s_b1_eid_.gpu_addr, s_b1_num_.gpu_addr,
+                         lw.down_proj.gpu_addr, lw.down_proj_scale.gpu_addr, s_moe_out_.gpu_addr},
+                        &p_dn, sizeof(p_dn), (H + 3u) / 4u, K_top, 1, 64, 1, 1);
+            mm_enc_barrier(ctx_);
+            struct { uint32_t B, H, top_k; float eps; } p_cb{1u, H, K_top, c.rms_norm_eps};
+            dispatch_1d(pso_moe_comb_b1_,
+                        {s_moe_out_.gpu_addr, lw.expert_output_norm_scale.gpu_addr,
+                         s_b1_eid_.gpu_addr, s_b1_w_.gpu_addr, s_b1_num_.gpu_addr, s_moe_pair_f32_.gpu_addr},
+                        &p_cb, sizeof(p_cb), 1, 1, 1, 256, 1, 1);
+        } else {
+            struct { uint32_t total_routes, n_local, up_gx, dn_gx; } pb{
+                (uint32_t)B * K_top, El_eff, (Im + 3u) / 4u, (H + 3u) / 4u};
+            dispatch_1d(pso_ep_buckets_,
+                        {s_local_eid_.gpu_addr, s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                         s_ep_work_tiles_.gpu_addr, s_indirect_up_.gpu_addr, s_indirect_dn_.gpu_addr},
+                        &pb, sizeof(pb), 1, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+            struct { uint32_t B, N, K, top_k, n_local, pad; } p_up{(uint32_t)B, Im, H, K_top, El_eff, 0u};
+            dispatch_indirect(pso_moe_ver_up_,
+                              {s_x_bf16_.gpu_addr, s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                               s_ep_work_tiles_.gpu_addr, lw.up_proj.gpu_addr, lw.up_proj_scale.gpu_addr, s_moe_mid_.gpu_addr},
+                              &p_up, sizeof(p_up), s_indirect_up_.gpu_addr, 64, 1, 1);
+            mm_enc_barrier(ctx_);
+            struct { uint32_t B, N, K, top_k, n_local, pad; } p_dn{(uint32_t)B, H, Im, K_top, El_eff, 0u};
+            dispatch_indirect(pso_moe_ver_dn_,
+                              {s_moe_mid_.gpu_addr, s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                               s_ep_work_tiles_.gpu_addr, lw.down_proj.gpu_addr, lw.down_proj_scale.gpu_addr, s_moe_out_.gpu_addr},
+                              &p_dn, sizeof(p_dn), s_indirect_dn_.gpu_addr, 64, 1, 1);
+            mm_enc_barrier(ctx_);
+            struct { uint32_t B, H, top_k; float eps; } p_cb{(uint32_t)B, H, K_top, c.rms_norm_eps};
+            dispatch_1d(pso_moe_comb_mb_,
+                        {s_moe_out_.gpu_addr, lw.expert_output_norm_scale.gpu_addr,
+                         s_local_eid_.gpu_addr, s_topk_w_.gpu_addr, s_moe_pair_f32_.gpu_addr},
+                        &p_cb, sizeof(p_cb), (uint32_t)B, 1, 1, 256, 1, 1);
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+
+        routed_out.resize((size_t)B * H);
+        std::memcpy(routed_out.data(), s_moe_pair_f32_.cpu_ptr, (size_t)B * H * sizeof(float));
+        std::vector<uint8_t> seen(El_eff, 0);
+        const uint32_t* eids = (const uint32_t*)s_local_eid_.cpu_ptr;
+        int uniq = 0;
+        for (int r = 0; r < B * (int)K_top; ++r) {
+            if (eids[r] < El_eff && !seen[eids[r]]) { seen[eids[r]] = 1; uniq++; }
+        }
+        return uniq;
+    }
+
+    // Public GPU helpers shared with DSparkDrafter (zero duplicated pipelines/buffers)
+    MMPipeline* pso_first_touch() const { return pso_first_touch_; }
+    MMPipeline* pso_flash_dec_red() const { return pso_flash_dec_red_; }
+    MMPipeline* pso_topk_local() const { return pso_topk_local_; }
+    MMBuffer* buf_rdma_send() const { return buf_rdma_send_; }
+    MMBuffer* buf_rdma_recv() const { return buf_rdma_recv_; }
+    uint64_t s_part_out_gpu() const { return s_part_out_.gpu_addr; }
+    uint64_t s_part_ml_gpu() const { return s_part_ml_.gpu_addr; }
+    uint64_t s_topk_local_gpu() const { return s_topk_local_.gpu_addr; }
+    void dispatch_1d_pub(MMPipeline* pso, std::initializer_list<uint64_t> bufs,
+                         const void* params, size_t psize,
+                         uint32_t gx, uint32_t gy, uint32_t gz,
+                         uint32_t tx, uint32_t ty, uint32_t tz) {
+        dispatch_1d(pso, bufs, params, psize, gx, gy, gz, tx, ty, tz);
+    }
+    void encode_bf16_matmul_pub(uint64_t A, uint64_t B_w, uint64_t C,
+                                int M, int N, int K, bool relu2,
+                                bool use_nax, bool use_small_nax) {
+        encode_bf16_matmul(A, B_w, C, M, N, K, relu2, use_nax, use_small_nax);
+    }
+    void encode_bf16_to_f32_matmul_pub(uint64_t A, uint64_t B_w, uint64_t C,
+                                       int M, int N, int K,
+                                       bool use_nax, bool use_small_nax) {
+        encode_bf16_to_f32_matmul(A, B_w, C, M, N, K, use_nax, use_small_nax);
+    }
+
+    // 100% bit-exact TP=2 vocab-sharded FP32 embedding gather (-4.0 GiB/Mac wired RAM!)
+    void gather_embeddings_f32(const uint32_t* token_ids, int B, float* dst_f32) {
+        const size_t H = (size_t)weights_.cfg.hidden_size;
+        const uint32_t v0 = (uint32_t)(rank_ * weights_.v_local);
+        const uint32_t v1 = v0 + (uint32_t)weights_.v_local;
+        const float* emb = (const float*)weights_.tok_embeddings.cpu_ptr;
+        for (int b = 0; b < B; ++b) {
+            uint32_t tid = token_ids[b];
+            float* out_row = dst_f32 + (size_t)b * H;
+            if (tid >= v0 && tid < v1) {
+                std::memcpy(out_row, emb + (size_t)(tid - v0) * H, H * sizeof(float));
+            } else {
+                std::memset(out_row, 0, H * sizeof(float));
+            }
+        }
+        if (world_size_ > 1) {
+            if (rdma_allreduce_sum_f32(rdma_, dst_f32, dst_f32, (size_t)B * H) != 0) {
+                fprintf(stderr, "[engine] FATAL: rank %d embed RDMA failed (B=%d)\n", rank_, B);
+                std::abort();
+            }
+        }
+    }
+
+private:
+    static double now_s() {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    }
+
+    void dispatch_1d(MMPipeline* pso, std::initializer_list<uint64_t> bufs,
+                     const void* params, size_t psize,
+                     uint32_t gx, uint32_t gy, uint32_t gz,
+                     uint32_t tx, uint32_t ty, uint32_t tz) {
+        mm_enc_set_pipeline(ctx_, pso);
+        uint32_t idx = 0;
+        for (uint64_t addr : bufs) {
+            mm_argtable_set_addr(at_, idx++, addr);
+        }
+        if (params && psize > 0) {
+            uint64_t p_addr = mm_push_constants(ctx_, params, psize);
+            mm_argtable_set_addr(at_, idx++, p_addr);
+        }
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg(ctx_, gx, gy, gz, tx, ty, tz);
+    }
+
+    void dispatch_indirect(MMPipeline* pso, std::initializer_list<uint64_t> bufs,
+                           const void* params, size_t psize,
+                           uint64_t indirect_gpu_addr,
+                           uint32_t tx, uint32_t ty, uint32_t tz) {
+        mm_enc_set_pipeline(ctx_, pso);
+        uint32_t idx = 0;
+        for (uint64_t addr : bufs) {
+            mm_argtable_set_addr(at_, idx++, addr);
+        }
+        if (params && psize > 0) {
+            uint64_t p_addr = mm_push_constants(ctx_, params, psize);
+            mm_argtable_set_addr(at_, idx++, p_addr);
+        }
+        mm_enc_set_argtable(ctx_, at_);
+        mm_enc_dispatch_tg_indirect(ctx_, indirect_gpu_addr, tx, ty, tz);
+    }
+
+    void encode_bf16_matmul(uint64_t A, uint64_t B_w, uint64_t C,
+                            int M, int N, int K, bool relu2,
+                            bool use_nax, bool use_small_nax) {
+        uint32_t flags = relu2 ? 1u : 0u;
+        if (M == 1) {
+            struct { uint32_t M, N, K, flags; } p{1u, (uint32_t)N, (uint32_t)K, flags};
+            dispatch_1d(pso_gemv_bf16_b1_, {A, B_w, C}, &p, sizeof(p),
+                        ((uint32_t)N + 7u) / 8u, 1, 1, 64, 1, 1);
+        } else if (M == 8) {
+            struct { uint32_t M, N, K, flags; } p{8u, (uint32_t)N, (uint32_t)K, flags};
+            dispatch_1d(pso_gemv_bf16_m8_2r_, {A, B_w, C}, &p, sizeof(p),
+                        ((uint32_t)N + 3u) / 4u, 1, 1, 64, 1, 1);
+        } else if (use_nax) {
+            struct { int32_t M, N, K; uint32_t flags; } p{M, N, K, flags};
+            dispatch_1d(pso_gemm_nax_, {A, B_w, C}, &p, sizeof(p),
+                        ((uint32_t)N + 63u) / 64u, ((uint32_t)M + 63u) / 64u, 1, 128, 1, 1);
+        } else if (use_small_nax) {
+            struct { int32_t M, N, K; uint32_t flags; } p{M, N, K, flags};
+            if (M <= 16 && N <= 16384 && K >= 128 && (K & 3) == 0) {
+                dispatch_1d(pso_gemm_16x64_sk4_, {A, B_w, s_sk4_part_.gpu_addr}, &p, sizeof(p),
+                            ((uint32_t)N + 63u) / 64u, ((uint32_t)M + 15u) / 16u, 4, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+                uint32_t tot = (uint32_t)M * (uint32_t)N;
+                dispatch_1d(pso_reduce_sk4_bf16_, {s_sk4_part_.gpu_addr, C}, &p, sizeof(p),
+                            (tot + 1023u) / 1024u, 1, 1, 256, 1, 1);
+            } else {
+                dispatch_1d(pso_gemm_16x32_, {A, B_w, C}, &p, sizeof(p),
+                            ((uint32_t)N + 31u) / 32u, ((uint32_t)M + 15u) / 16u, 1, 64, 1, 1);
+            }
+        } else {
+            struct { uint32_t M, N, K, flags; } p{(uint32_t)M, (uint32_t)N, (uint32_t)K, flags};
+            dispatch_1d(pso_gemv_bf16_mb_, {A, B_w, C}, &p, sizeof(p),
+                        ((uint32_t)N + 3u) / 4u, ((uint32_t)M + 15u) / 16u, 1, 128, 1, 1);
+        }
+    }
+
+    void encode_bf16_to_f32_matmul(uint64_t A, uint64_t B_w, uint64_t C,
+                                   int M, int N, int K,
+                                   bool use_nax, bool use_small_nax) {
+        if (M == 1) {
+            struct { uint32_t M, N, K, flags; } p{1u, (uint32_t)N, (uint32_t)K, 0u};
+            dispatch_1d(pso_gemv_bf16_f32_b1_, {A, B_w, C}, &p, sizeof(p),
+                        ((uint32_t)N + 7u) / 8u, 1, 1, 64, 1, 1);
+        } else if (M == 8) {
+            struct { uint32_t M, N, K, flags; } p{8u, (uint32_t)N, (uint32_t)K, 0u};
+            dispatch_1d(pso_gemv_bf16_f32_m8_2r_, {A, B_w, C}, &p, sizeof(p),
+                        ((uint32_t)N + 3u) / 4u, 1, 1, 64, 1, 1);
+        } else if (use_nax) {
+            struct { int32_t M, N, K; uint32_t flags; } p{M, N, K, 0u};
+            dispatch_1d(pso_gemm_f32_nax_, {A, B_w, C}, &p, sizeof(p),
+                        ((uint32_t)N + 63u) / 64u, ((uint32_t)M + 63u) / 64u, 1, 128, 1, 1);
+        } else if (use_small_nax) {
+            struct { int32_t M, N, K; uint32_t flags; } p{M, N, K, 0u};
+            if (M <= 16 && N <= 16384 && K >= 128 && (K & 3) == 0) {
+                dispatch_1d(pso_gemm_16x64_sk4_, {A, B_w, s_sk4_part_.gpu_addr}, &p, sizeof(p),
+                            ((uint32_t)N + 63u) / 64u, ((uint32_t)M + 15u) / 16u, 4, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+                uint32_t tot = (uint32_t)M * (uint32_t)N;
+                dispatch_1d(pso_reduce_sk4_f32_, {s_sk4_part_.gpu_addr, C}, &p, sizeof(p),
+                            (tot + 1023u) / 1024u, 1, 1, 256, 1, 1);
+            } else {
+                dispatch_1d(pso_gemm_f32_16x64_, {A, B_w, C}, &p, sizeof(p),
+                            ((uint32_t)N + 63u) / 64u, ((uint32_t)M + 15u) / 16u, 1, 128, 1, 1);
+            }
+        } else {
+            struct { uint32_t M, N, K, flags; } p{(uint32_t)M, (uint32_t)N, (uint32_t)K, 0u};
+            dispatch_1d(pso_gemv_bf16_f32_mb_, {A, B_w, C}, &p, sizeof(p),
+                        ((uint32_t)N + 3u) / 4u, ((uint32_t)M + 15u) / 16u, 1, 128, 1, 1);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Cross-Layer Causal Double-Buffered Prefill (Lever 3b)
+    // Splits chunk B into 2 causal micro-batches mb0=[0..B0), mb1=[B0..B) and
+    // overlaps 100% of Attn + MoE BF16 RDMA AllReduces behind opposite-mb GPU
+    // compute via mm_cmd_submit_async + mm_cmd_wait_ticket!
+    // Zero extra scratch memory; 100% causal KV exactness!
+    // ------------------------------------------------------------------------
+    void forward_prefill_pipelined(const uint32_t* token_ids, int B, int pos_offset, int logits_tail_count) {
+        const auto& c = weights_.cfg;
+        const uint32_t H = (uint32_t)c.hidden_size;
+        const uint32_t D = (uint32_t)c.head_dim;
+        const uint32_t HQ = (uint32_t)weights_.hq_local;
+        const uint32_t HK = (uint32_t)weights_.hk_local;
+        const uint32_t E = (uint32_t)c.num_experts;
+        const uint32_t Eh = (uint32_t)weights_.e_home;
+        const uint32_t El = (uint32_t)weights_.e_local;
+        const uint32_t K_top = (uint32_t)c.num_experts_per_tok;
+        const uint32_t Im = (uint32_t)c.moe_intermediate_size;
+        const uint32_t Is_loc = (uint32_t)(c.shared_intermediate_size / world_size_);
+        const uint32_t Id_loc = (uint32_t)(c.first_dense_intermediate_size / world_size_);
+        const uint32_t qkv_dim = (HQ + 2u * HK) * D;
+
+        std::memcpy(s_tok_ids_.cpu_ptr, token_ids, (size_t)B * sizeof(uint32_t));
+        gather_embeddings_f32(token_ids, B, (float*)s_h_res_.cpu_ptr);
+        stats_.prof_attn_gpu_ms = stats_.prof_attn_hw_ms = stats_.prof_attn_sub_ms = stats_.prof_attn_enc_ms = stats_.prof_attn_rdma_ms = 0.0;
+        stats_.prof_moe_gpu_ms = stats_.prof_moe_hw_ms = stats_.prof_moe_sub_ms = stats_.prof_moe_enc_ms = stats_.prof_moe_rdma_ms = 0.0;
+        stats_.prof_lmhead_ms = stats_.prof_topk_ms = 0.0;
+
+        int mb_len[2];
+        mb_len[0] = (B / 2) & ~15;
+        if (mb_len[0] < 64) mb_len[0] = B / 2;
+        mb_len[1] = B - mb_len[0];
+        int mb_off[2] = {0, mb_len[0]};
+
+        // Per-micro-batch disjoint GPU/CPU slices inside existing scratchpad
+        uint64_t tok_gpu[2], h_res_gpu[2], x_gpu[2], attn_b_gpu[2], moe_rt_gpu[2], moe_sh_gpu[2];
+        uint16_t* attn_b_cpu[2];
+        uint16_t* moe_pair_cpu[2];
+        for (int m = 0; m < 2; ++m) {
+            uint64_t off = (uint64_t)mb_off[m];
+            tok_gpu[m]      = s_tok_ids_.gpu_addr      + off * 4ull;
+            h_res_gpu[m]    = s_h_res_.gpu_addr        + off * H * 4ull;
+            x_gpu[m]        = s_x_bf16_.gpu_addr       + off * H * 2ull;
+            attn_b_gpu[m]   = s_branch_bf16_.gpu_addr  + off * H * 2ull;
+            attn_b_cpu[m]   = (uint16_t*)s_branch_bf16_.cpu_ptr + off * H;
+            // BF16 stacked pair: [routed (Bm*H bf16), shared (Bm*H bf16)] = Bm*H*4 bytes
+            moe_rt_gpu[m]   = s_moe_pair_f32_.gpu_addr + off * H * 4ull;
+            moe_sh_gpu[m]   = moe_rt_gpu[m]            + (uint64_t)mb_len[m] * H * 2ull;
+            moe_pair_cpu[m] = (uint16_t*)((uint8_t*)s_moe_pair_f32_.cpu_ptr + off * H * 4ull);
+        }
+
+        auto aux_slot_for = [&](int lid) -> int {
+            if (!ecfg_.capture_aux) return -1;
+            for (int ai = 0; ai < NUM_AUX_LAYERS; ++ai) {
+                if (AUX_LAYER_IDS[ai] == lid) return ai;
+            }
+            return -1;
+        };
+        auto aux_gpu_for = [&](int slot, int m) -> uint64_t {
+            if (slot < 0) return s_aux_buf_.gpu_addr;
+            return s_aux_buf_.gpu_addr + (uint64_t)mb_off[m] * 5ull * H * 2ull;
+        };
+
+        auto encode_attn = [&](int lid, int m) {
+            const auto& lw = weights_.layers[lid];
+            const bool is_local = c.is_local_layer(lid);
+            const uint32_t kv_cap = is_local ? (uint32_t)ecfg_.swa_ring_cap : (uint32_t)ecfg_.max_ctx;
+            const int Bm = mb_len[m];
+            const int pos_m = pos_offset + mb_off[m];
+
+            encode_bf16_matmul(x_gpu[m], lw.wqkv.gpu_addr, s_qkv_.gpu_addr,
+                               Bm, (int)qkv_dim, (int)H, false, true, false);
+            mm_enc_barrier(ctx_);
+            {
+                struct {
+                    uint32_t B, HQ, HK, pos_offset, kv_cap, is_local;
+                    float rope_theta, eps;
+                    uint32_t is_tree, pad_t;
+                    uint32_t tree_pos[16];
+                } p{};
+                p.B = (uint32_t)Bm; p.HQ = HQ; p.HK = HK;
+                p.pos_offset = (uint32_t)pos_m; p.kv_cap = kv_cap;
+                p.is_local = is_local ? 1u : 0u;
+                p.rope_theta = c.rope_theta; p.eps = c.rms_norm_eps;
+                dispatch_1d(pso_qk_rope_kv_,
+                            {s_qkv_.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr,
+                             s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr},
+                            &p, sizeof(p), HQ + HK, (uint32_t)Bm, 1, 32, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+            {
+                float attn_scale = (1.0f / std::sqrt((float)D)) * (is_local ? 1.0f : c.global_attention_scale);
+                struct { uint32_t B, HQ, HK, pos_offset, kv_cap, window_size, is_local; float scale; } p{
+                    (uint32_t)Bm, HQ, HK, (uint32_t)pos_m, kv_cap,
+                    (uint32_t)c.local_attention_window, is_local ? 1u : 0u, attn_scale};
+                dispatch_1d(pso_flash_prefill_,
+                            {s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr, s_attn_out_.gpu_addr},
+                            &p, sizeof(p), ((uint32_t)Bm + 31u) / 32u, HQ, 1, 128, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+            encode_bf16_matmul(s_attn_out_.gpu_addr, lw.wo.gpu_addr, attn_b_gpu[m],
+                               Bm, (int)H, (int)(HQ * D), false, true, false);
+        };
+
+        auto encode_post_attn = [&](int lid, int m) {
+            const auto& lw = weights_.layers[lid];
+            struct { uint32_t B, H; float eps; uint32_t save_aux; } p{(uint32_t)mb_len[m], H, c.rms_norm_eps, 0u};
+            dispatch_1d(pso_post_res_next_,
+                        {attn_b_gpu[m], h_res_gpu[m], lw.post_attention_norm.gpu_addr,
+                         lw.post_attn_branch_coeff.gpu_addr, lw.post_attn_res_coeff.gpu_addr,
+                         lw.ffn_norm.gpu_addr, x_gpu[m], s_aux_buf_.gpu_addr},
+                        &p, sizeof(p), (uint32_t)mb_len[m], 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        };
+
+        auto encode_ffn = [&](int lid, int m) {
+            const auto& lw = weights_.layers[lid];
+            const int Bm = mb_len[m];
+            if (!c.is_moe_layer(lid)) {
+                encode_bf16_matmul(x_gpu[m], lw.dense_up.gpu_addr, s_dense_mid_.gpu_addr,
+                                   Bm, (int)Id_loc, (int)H, true, true, false);
+                mm_enc_barrier(ctx_);
+                encode_bf16_matmul(s_dense_mid_.gpu_addr, lw.dense_down.gpu_addr, attn_b_gpu[m],
+                                   Bm, (int)H, (int)Id_loc, false, true, false);
+            } else {
+                const bool use_nax_m = (Bm >= ecfg_.moe_prefill_min);
+                encode_bf16_to_f32_matmul(x_gpu[m], lw.gate_kernel.gpu_addr, s_router_logits_.gpu_addr,
+                                          Bm, (int)E, (int)H, true, false);
+                mm_enc_barrier(ctx_);
+                {
+                    struct { uint32_t B, E, top_k, expert_start, expert_end; float routed_scale; uint32_t use_balance, _pad_rb; } p{
+                        (uint32_t)Bm, E, K_top, (uint32_t)(rank_ * (int)Eh), (uint32_t)((rank_ + 1) * (int)Eh),
+                        c.moe_routed_scaling_factor, 0u, 0u};
+                    dispatch_1d(pso_router_topk_,
+                                {s_router_logits_.gpu_addr, lw.router_bias.gpu_addr,
+                                 s_local_eid_.gpu_addr, s_topk_w_.gpu_addr,
+                                 s_b1_eid_.gpu_addr, s_b1_w_.gpu_addr, s_b1_num_.gpu_addr},
+                                &p, sizeof(p), (uint32_t)Bm, 1, 1, 256, 1, 1);
+                    mm_enc_barrier(ctx_);
+                }
+                {
+                    uint32_t up_gx = use_nax_m ? ((Im + 63u) / 64u) : ((Im + 3u) / 4u);
+                    uint32_t dn_gx = use_nax_m ? ((H + 63u) / 64u) : ((H + 3u) / 4u);
+                    struct { uint32_t total_routes, n_local, up_gx, dn_gx; } pb{
+                        (uint32_t)Bm * K_top, Eh, up_gx, dn_gx};
+                    dispatch_1d(pso_ep_buckets_,
+                                {s_local_eid_.gpu_addr, s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                                 s_ep_work_tiles_.gpu_addr, s_indirect_up_.gpu_addr, s_indirect_dn_.gpu_addr},
+                                &pb, sizeof(pb), 1, 1, 1, 256, 1, 1);
+                    mm_enc_barrier(ctx_);
+                }
+                if (use_nax_m) {
+                    struct { uint32_t B, N, K, top_k, n_local, flags; } p_up{(uint32_t)Bm, Im, H, K_top, Eh, 1u};
+                    dispatch_indirect(pso_moe_prefill_nax_,
+                                      {x_gpu[m], s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                                       s_ep_work_tiles_.gpu_addr, lw.up_proj.gpu_addr, lw.up_proj_scale.gpu_addr,
+                                       s_moe_mid_.gpu_addr},
+                                      &p_up, sizeof(p_up), s_indirect_up_.gpu_addr, 128, 1, 1);
+                    mm_enc_barrier(ctx_);
+                    struct { uint32_t B, N, K, top_k, n_local, flags; } p_dn{(uint32_t)Bm, H, Im, K_top, Eh, 0u};
+                    dispatch_indirect(pso_moe_prefill_nax_,
+                                      {s_moe_mid_.gpu_addr, s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                                       s_ep_work_tiles_.gpu_addr, lw.down_proj.gpu_addr, lw.down_proj_scale.gpu_addr,
+                                       s_moe_out_.gpu_addr},
+                                      &p_dn, sizeof(p_dn), s_indirect_dn_.gpu_addr, 128, 1, 1);
+                    mm_enc_barrier(ctx_);
+                } else {
+                    struct { uint32_t B, N, K, top_k, n_local, pad; } p_up{(uint32_t)Bm, Im, H, K_top, Eh, 0u};
+                    dispatch_indirect(pso_moe_ver_up_,
+                                      {x_gpu[m], s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                                       s_ep_work_tiles_.gpu_addr, lw.up_proj.gpu_addr, lw.up_proj_scale.gpu_addr,
+                                       s_moe_mid_.gpu_addr},
+                                      &p_up, sizeof(p_up), s_indirect_up_.gpu_addr, 64, 1, 1);
+                    mm_enc_barrier(ctx_);
+                    struct { uint32_t B, N, K, top_k, n_local, pad; } p_dn{(uint32_t)Bm, H, Im, K_top, Eh, 0u};
+                    dispatch_indirect(pso_moe_ver_dn_,
+                                      {s_moe_mid_.gpu_addr, s_ep_offsets_.gpu_addr, s_ep_sorted_.gpu_addr,
+                                       s_ep_work_tiles_.gpu_addr, lw.down_proj.gpu_addr, lw.down_proj_scale.gpu_addr,
+                                       s_moe_out_.gpu_addr},
+                                      &p_dn, sizeof(p_dn), s_indirect_dn_.gpu_addr, 64, 1, 1);
+                    mm_enc_barrier(ctx_);
+                }
+                {
+                    struct { uint32_t B, H, top_k; float eps; } p_cb{(uint32_t)Bm, H, K_top, c.rms_norm_eps};
+                    dispatch_1d(pso_moe_comb_mb_bf16_,
+                                {s_moe_out_.gpu_addr, lw.expert_output_norm_scale.gpu_addr,
+                                 s_local_eid_.gpu_addr, s_topk_w_.gpu_addr, moe_rt_gpu[m]},
+                                &p_cb, sizeof(p_cb), (uint32_t)Bm, 1, 1, 256, 1, 1);
+                }
+                encode_bf16_matmul(x_gpu[m], lw.shared_up.gpu_addr, s_sh_mid_.gpu_addr,
+                                   Bm, (int)Is_loc, (int)H, true, true, false);
+                mm_enc_barrier(ctx_);
+                encode_bf16_matmul(s_sh_mid_.gpu_addr, lw.shared_down.gpu_addr, moe_sh_gpu[m],
+                                   Bm, (int)H, (int)Is_loc, false, true, false);
+            }
+        };
+
+        auto encode_post_ffn = [&](int prev_lid, int m) {
+            const auto& plw = weights_.layers[prev_lid];
+            uint64_t next_norm_gpu = (prev_lid + 1 < c.num_hidden_layers)
+                                         ? weights_.layers[prev_lid + 1].attention_norm.gpu_addr
+                                         : weights_.norm_weight.gpu_addr;
+            int aslot = aux_slot_for(prev_lid);
+            struct { uint32_t B, H; float eps; uint32_t save_aux; } p{
+                (uint32_t)mb_len[m], H, c.rms_norm_eps, (aslot >= 0) ? (uint32_t)(aslot + 1) : 0u};
+            if (!c.is_moe_layer(prev_lid)) {
+                dispatch_1d(pso_post_res_next_,
+                            {attn_b_gpu[m], h_res_gpu[m], plw.post_ffn_norm.gpu_addr,
+                             plw.post_ffn_branch_coeff.gpu_addr, plw.post_ffn_res_coeff.gpu_addr,
+                             next_norm_gpu, x_gpu[m], aux_gpu_for(aslot, m)},
+                            &p, sizeof(p), (uint32_t)mb_len[m], 1, 1, 256, 1, 1);
+            } else {
+                dispatch_1d(pso_moe_fin_res_next_bf16_,
+                            {moe_rt_gpu[m], moe_sh_gpu[m], plw.shared_output_norm_scale.gpu_addr,
+                             h_res_gpu[m], plw.post_ffn_norm.gpu_addr,
+                             plw.post_ffn_branch_coeff.gpu_addr, plw.post_ffn_res_coeff.gpu_addr,
+                             next_norm_gpu, x_gpu[m], aux_gpu_for(aslot, m)},
+                            &p, sizeof(p), (uint32_t)mb_len[m], 1, 1, 256, 1, 1);
+            }
+            mm_enc_barrier(ctx_);
+        };
+
+        auto do_rdma_bf16 = [&](uint16_t* ptr, size_t elems, double& prof_acc, const char* tag, int lid) {
+            if (world_size_ <= 1) return;
+            double tr0 = ecfg_.profile ? now_s() : 0.0;
+            if (rdma_allreduce_sum_bf16(rdma_, ptr, ptr, elems) != 0) {
+                fprintf(stderr, "[engine] FATAL: rank %d pipelined %s RDMA failed at layer %d\n", rank_, tag, lid);
+                std::abort();
+            }
+            if (ecfg_.profile) {
+                prof_acc += (now_s() - tr0) * 1000.0;
+            }
+        };
+
+        auto wait_gpu = [&](uint64_t tk, double& prof_wait) {
+            if (tk == 0) return;
+            double tw0 = ecfg_.profile ? now_s() : 0.0;
+            if (mm_cmd_wait_ticket(ctx_, tk) != 0) std::abort();
+            if (ecfg_.profile) {
+                prof_wait += (now_s() - tw0) * 1000.0;
+            }
+        };
+
+        uint64_t tk = 0;
+        for (int lid = 0; lid < c.num_hidden_layers; ++lid) {
+            // Seg A: [Embed or PostFFN(l-1)] + Attn(mb0, l)  ||  Overlap: RDMA[FFN(mb1, l-1)]
+            wait_gpu(tk, stats_.prof_moe_gpu_ms);
+            mm_cmd_set_bank(ctx_, (lid >= split_layer_) ? 1 : 0);
+            mm_cmd_begin(ctx_);
+            if (lid == 0) mm_cmd_use_buf(ctx_, weights_.tok_embeddings.buf);
+            else use_layer_slabs(lid - 1);
+            use_layer_slabs(lid);
+            mm_enc_begin(ctx_);
+            if (lid == 0) {
+                struct { uint32_t B, H; float eps; uint32_t pad; } pe{(uint32_t)mb_len[0], H, c.rms_norm_eps, 0};
+                dispatch_1d(pso_first_norm_,
+                            {h_res_gpu[0], weights_.layers[0].attention_norm.gpu_addr, x_gpu[0]},
+                            &pe, sizeof(pe), (uint32_t)mb_len[0], 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            } else {
+                encode_post_ffn(lid - 1, 0);
+            }
+            encode_attn(lid, 0);
+            mm_enc_end(ctx_);
+            tk = mm_cmd_submit_async(ctx_);
+            if (lid > 0) {
+                if (!c.is_moe_layer(lid - 1))
+                    do_rdma_bf16(attn_b_cpu[1], (size_t)mb_len[1] * H, stats_.prof_moe_rdma_ms, "dense1", lid - 1);
+                else
+                    do_rdma_bf16(moe_pair_cpu[1], (size_t)mb_len[1] * H * 2u, stats_.prof_moe_rdma_ms, "moe1", lid - 1);
+            }
+
+            // Seg B: [Embed or PostFFN(l-1)] + Attn(mb1, l)  ||  Overlap: RDMA[Attn(mb0, l)]
+            wait_gpu(tk, stats_.prof_attn_gpu_ms);
+            mm_cmd_begin(ctx_);
+            if (lid == 0) mm_cmd_use_buf(ctx_, weights_.tok_embeddings.buf);
+            else use_layer_slabs(lid - 1);
+            use_layer_slabs(lid);
+            mm_enc_begin(ctx_);
+            if (lid == 0) {
+                struct { uint32_t B, H; float eps; uint32_t pad; } pe{(uint32_t)mb_len[1], H, c.rms_norm_eps, 0};
+                dispatch_1d(pso_first_norm_,
+                            {h_res_gpu[1], weights_.layers[0].attention_norm.gpu_addr, x_gpu[1]},
+                            &pe, sizeof(pe), (uint32_t)mb_len[1], 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            } else {
+                encode_post_ffn(lid - 1, 1);
+            }
+            encode_attn(lid, 1);
+            mm_enc_end(ctx_);
+            tk = mm_cmd_submit_async(ctx_);
+            do_rdma_bf16(attn_b_cpu[0], (size_t)mb_len[0] * H, stats_.prof_attn_rdma_ms, "attn0", lid);
+
+            // Seg C: PostAttn(mb0, l) + FFN(mb0, l)  ||  Overlap: RDMA[Attn(mb1, l)]
+            wait_gpu(tk, stats_.prof_attn_gpu_ms);
+            mm_cmd_begin(ctx_);
+            use_layer_slabs(lid);
+            mm_enc_begin(ctx_);
+            encode_post_attn(lid, 0);
+            encode_ffn(lid, 0);
+            mm_enc_end(ctx_);
+            tk = mm_cmd_submit_async(ctx_);
+            do_rdma_bf16(attn_b_cpu[1], (size_t)mb_len[1] * H, stats_.prof_attn_rdma_ms, "attn1", lid);
+
+            // Seg D: PostAttn(mb1, l) + FFN(mb1, l)  ||  Overlap: RDMA[FFN(mb0, l)]
+            wait_gpu(tk, stats_.prof_moe_gpu_ms);
+            mm_cmd_begin(ctx_);
+            use_layer_slabs(lid);
+            mm_enc_begin(ctx_);
+            encode_post_attn(lid, 1);
+            encode_ffn(lid, 1);
+            mm_enc_end(ctx_);
+            tk = mm_cmd_submit_async(ctx_);
+            if (!c.is_moe_layer(lid))
+                do_rdma_bf16(attn_b_cpu[0], (size_t)mb_len[0] * H, stats_.prof_moe_rdma_ms, "dense0", lid);
+            else
+                do_rdma_bf16(moe_pair_cpu[0], (size_t)mb_len[0] * H * 2u, stats_.prof_moe_rdma_ms, "moe0", lid);
+        }
+
+        // Epilogue 1: PostFFN(mb0, last)  ||  Overlap: RDMA[FFN(mb1, last)]
+        int last_lid = c.num_hidden_layers - 1;
+        wait_gpu(tk, stats_.prof_moe_gpu_ms);
+        mm_cmd_begin(ctx_);
+        use_layer_slabs(last_lid);
+        mm_enc_begin(ctx_);
+        encode_post_ffn(last_lid, 0);
+        mm_enc_end(ctx_);
+        tk = mm_cmd_submit_async(ctx_);
+        if (!c.is_moe_layer(last_lid))
+            do_rdma_bf16(attn_b_cpu[1], (size_t)mb_len[1] * H, stats_.prof_moe_rdma_ms, "dense1", last_lid);
+        else
+            do_rdma_bf16(moe_pair_cpu[1], (size_t)mb_len[1] * H * 2u, stats_.prof_moe_rdma_ms, "moe1", last_lid);
+        wait_gpu(tk, stats_.prof_moe_gpu_ms);
+
+        // Epilogue 2: PostFFN(mb1, last) + LM Head + TopK
+        double t_lm = ecfg_.profile ? now_s() : 0.0;
+        mm_cmd_begin(ctx_);
+        use_layer_slabs(last_lid);
+        if (logits_tail_count > 0) mm_cmd_use_buf(ctx_, weights_.lm_head.buf);
+        mm_enc_begin(ctx_);
+        encode_post_ffn(last_lid, 1);
+        if (logits_tail_count > 0) {
+            int start_row = B - logits_tail_count;
+            uint64_t x_tail_gpu = s_x_bf16_.gpu_addr + (uint64_t)start_row * H * 2ull;
+            int M = logits_tail_count;
+            int Vl = weights_.v_local;
+            encode_bf16_to_f32_matmul(x_tail_gpu, weights_.lm_head.gpu_addr, s_logits_local_.gpu_addr,
+                                      M, Vl, (int)H, (M >= 16), (M >= 9 && M < 16));
+            mm_enc_barrier(ctx_);
+            struct { uint32_t M, V_local, vocab_offset, k_out; } p{
+                (uint32_t)M, (uint32_t)Vl, (uint32_t)(rank_ * Vl), 64u};
+            dispatch_1d(pso_topk_local_,
+                        {s_logits_local_.gpu_addr, s_topk_local_.gpu_addr},
+                        &p, sizeof(p), (uint32_t)M, 1, 1, 1024, 1, 1);
+        }
+        mm_enc_end(ctx_);
+        mm_cmd_submit_and_wait(ctx_, nullptr);
+        if (ecfg_.profile && logits_tail_count > 0) {
+            stats_.prof_lmhead_ms = (now_s() - t_lm) * 1000.0;
+        }
+    }
+
+    void build_layer_slab_index() {
+        int L = weights_.cfg.num_hidden_layers;
+        layer_slabs_.assign((size_t)L, {});
+        for (int lid = 0; lid < L; ++lid) {
+            auto& v = layer_slabs_[lid];
+            auto add = [&](MMBuffer* b) {
+                if (!b) return;
+                if (std::find(v.begin(), v.end(), b) == v.end()) v.push_back(b);
+            };
+            const auto& lw = weights_.layers[lid];
+            add(lw.attention_norm.buf);
+            add(lw.post_attention_norm.buf);
+            add(lw.post_attn_branch_coeff.buf);
+            add(lw.post_attn_res_coeff.buf);
+            add(lw.ffn_norm.buf);
+            add(lw.post_ffn_norm.buf);
+            add(lw.post_ffn_branch_coeff.buf);
+            add(lw.post_ffn_res_coeff.buf);
+            add(lw.q_norm.buf);
+            add(lw.k_norm.buf);
+            add(lw.wqkv.buf);
+            add(lw.wo.buf);
+            add(lw.dense_up.buf);
+            add(lw.dense_down.buf);
+            add(lw.gate_kernel.buf);
+            add(lw.router_bias.buf);
+            add(lw.rep_map.buf);
+            add(lw.up_proj.buf);
+            add(lw.up_proj_scale.buf);
+            add(lw.down_proj.buf);
+            add(lw.down_proj_scale.buf);
+            add(lw.expert_output_norm_scale.buf);
+            add(lw.shared_up.buf);
+            add(lw.shared_down.buf);
+            add(lw.shared_output_norm_scale.buf);
+            // PostFFN also reads next layer's attention_norm (or final norm_weight)
+            if (lid + 1 < L) add(weights_.layers[lid + 1].attention_norm.buf);
+            else add(weights_.norm_weight.buf);
+        }
+
+        // Bank 0 (tok_emb + L0..split-1) and Bank 1 (Lsplit-1 PostFFN + Lsplit..L-1 + norm + lm_head)
+        // are already strictly isolated at slab allocation time (ZERO shared slabs between bank 0 & bank 1!).
+        // Only attach lm_head to bank 2 for DSpark (tok_embeddings is CPU-gathered via TP=2 RDMA -> -8 GiB off Bank 2!)
+        split_layer_ = (L >= 8) ? (L / 2) : L;
+        mm_buf_attach_bank(ctx_, weights_.lm_head.buf, 2);
+        mm_residency_commit(ctx_);
+    }
+
+    inline void use_layer_slabs(int lid) {
+        for (MMBuffer* b : layer_slabs_[lid]) {
+            mm_cmd_use_buf(ctx_, b);
+        }
+    }
+
+    void alloc_kv_and_scratch() {
+        const auto& c = weights_.cfg;
+        size_t Bmax = (size_t)ecfg_.chunk_size;
+        size_t Bgpu = (ecfg_.pipe_prefill_min <= ecfg_.chunk_size && Bmax >= 512)
+                          ? std::max<size_t>(256, (Bmax + 1) / 2)
+                          : Bmax;
+        size_t H = (size_t)c.hidden_size;
+        size_t D = (size_t)c.head_dim;
+        size_t HQ = (size_t)weights_.hq_local;
+        size_t HK = (size_t)weights_.hk_local;
+        size_t E = (size_t)c.num_experts;
+        size_t El = (size_t)weights_.e_local;
+        size_t K_top = (size_t)c.num_experts_per_tok;
+        size_t Im = (size_t)c.moe_intermediate_size;
+        size_t Is_loc = (size_t)(c.shared_intermediate_size / world_size_);
+        size_t Id_loc = (size_t)(c.first_dense_intermediate_size / world_size_);
+
+        k_caches_.resize(c.num_hidden_layers);
+        v_caches_.resize(c.num_hidden_layers);
+        for (int lid = 0; lid < c.num_hidden_layers; ++lid) {
+            size_t cap = c.is_local_layer(lid) ? (size_t)ecfg_.swa_ring_cap : (size_t)ecfg_.max_ctx;
+            size_t kv_bytes = HK * cap * D * 2;
+            k_caches_[lid] = kv_arena_->alloc(kv_bytes);
+            v_caches_[lid] = kv_arena_->alloc(kv_bytes);
+        }
+
+        // Persistent per-token scratch (full Bmax) + single-microbatch GPU scratch (Bgpu)
+        s_tok_ids_       = kv_arena_->alloc(Bmax * sizeof(uint32_t));
+        s_h_res_         = kv_arena_->alloc(Bmax * H * 4);
+        s_x_bf16_        = kv_arena_->alloc(Bmax * H * 2);
+        s_qkv_           = kv_arena_->alloc(Bgpu * (HQ + 2 * HK) * D * 2);
+        s_q_             = kv_arena_->alloc(Bgpu * HQ * D * 2);
+        s_attn_out_      = kv_arena_->alloc(Bgpu * HQ * D * 2);
+        s_branch_bf16_   = kv_arena_->alloc(Bmax * H * 2);
+        s_dense_mid_     = kv_arena_->alloc(Bgpu * Id_loc * 2);
+        s_sh_mid_        = kv_arena_->alloc(Bgpu * Is_loc * 2);
+        s_router_logits_ = kv_arena_->alloc(Bgpu * E * 4);
+        s_local_eid_     = kv_arena_->alloc(Bgpu * K_top * 4);
+        s_topk_w_        = kv_arena_->alloc(Bgpu * K_top * 4);
+        s_b1_eid_        = kv_arena_->alloc(K_top * 4);
+        s_b1_w_          = kv_arena_->alloc(K_top * 4);
+        s_b1_num_        = kv_arena_->alloc(16);
+        s_ep_offsets_    = kv_arena_->alloc((El * 2 + 4) * 4);
+        s_ep_sorted_     = kv_arena_->alloc(Bgpu * K_top * 4);
+        size_t max_tiles = El + (Bgpu * K_top + 63) / 64 + 16;
+        s_ep_work_tiles_ = kv_arena_->alloc(max_tiles * 8);
+        s_indirect_up_   = kv_arena_->alloc(16);
+        s_indirect_dn_   = kv_arena_->alloc(16);
+        s_moe_mid_       = kv_arena_->alloc(Bgpu * K_top * Im * 2);
+        s_moe_out_       = kv_arena_->alloc(Bgpu * K_top * H * 2);
+        s_moe_pair_f32_  = kv_arena_->alloc(Bmax * H * 4 * 2);
+        s_part_out_      = kv_arena_->alloc((size_t)ecfg_.max_decode_batch * HQ * 64 * D * 4);
+        s_part_ml_       = kv_arena_->alloc((size_t)ecfg_.max_decode_batch * HQ * 64 * 2 * 4);
+        // Logits buffer: up to max_decode_batch rows (or Bmax for KLD if <= chunk_size)
+        size_t max_logits_rows = std::max((size_t)ecfg_.max_decode_batch, (size_t)64);
+        s_logits_local_  = kv_arena_->alloc(max_logits_rows * (size_t)weights_.v_local * 4);
+        s_topk_local_    = kv_arena_->alloc(max_logits_rows * sizeof(LocalTopKOutput));
+        s_aux_buf_       = kv_arena_->alloc((ecfg_.capture_aux ? (size_t)NUM_AUX_LAYERS : 1ull) * Bmax * H * 2);
+        s_kv_ptrs_       = kv_arena_->alloc((size_t)c.num_hidden_layers * 2ull * sizeof(uint64_t));
+        s_sk4_part_      = kv_arena_->alloc(4ull * 16ull * 16384ull * 4ull); // 4 MiB split-K=4 NAX partial buffer
+    }
+
+    EngineConfig ecfg_;
+    int rank_ = 0;
+    int world_size_ = 1;
+    RdmaContext* rdma_ = nullptr;
+    MMContext* ctx_ = nullptr;
+    MMArgTable* at_ = nullptr;
+    MMBuffer* buf_rdma_send_ = nullptr;
+    MMBuffer* buf_rdma_recv_ = nullptr;
+
+    MetalArena* weight_arena_ = nullptr;
+    MetalArena* kv_arena_ = nullptr;
+    ModelWeights weights_;
+    std::vector<std::vector<MMBuffer*>> layer_slabs_;
+    int split_layer_ = 32;
+    EngineStats stats_;
+    std::vector<uint32_t> cached_tokens_;
+    std::mt19937_64 rng_{42};
+    bool moe_probe_on_ = false;
+    std::vector<MoeProbeSample> moe_probe_samples_;
+
+    std::vector<Slice> k_caches_, v_caches_;
+    Slice s_tok_ids_, s_h_res_, s_x_bf16_, s_qkv_, s_q_, s_attn_out_, s_branch_bf16_;
+    Slice s_dense_mid_, s_sh_mid_, s_router_logits_, s_local_eid_, s_topk_w_;
+    Slice s_b1_eid_, s_b1_w_, s_b1_num_, s_ep_offsets_, s_ep_sorted_, s_ep_work_tiles_, s_indirect_up_, s_indirect_dn_;
+    Slice s_moe_mid_, s_moe_out_, s_moe_pair_f32_, s_part_out_, s_part_ml_;
+    Slice s_logits_local_, s_topk_local_, s_aux_buf_, s_kv_ptrs_, s_sk4_part_;
+
+    MMPipeline* pso_first_touch_ = nullptr;
+    MMPipeline* pso_embed_first_norm_ = nullptr;
+    MMPipeline* pso_first_norm_ = nullptr;
+    MMPipeline* pso_post_res_next_ = nullptr;
+    MMPipeline* pso_moe_fin_res_next_ = nullptr;
+    MMPipeline* pso_moe_fin_res_next_bf16_ = nullptr;
+    MMPipeline* pso_qk_rope_kv_ = nullptr;
+    MMPipeline* pso_flash_dec_sk_ = nullptr;
+    MMPipeline* pso_flash_dec_gqa8_sk_ = nullptr;
+    MMPipeline* pso_flash_dec_red_ = nullptr;
+    MMPipeline* pso_gemv_bf16_b1_ = nullptr;
+    MMPipeline* pso_gemv_bf16_f32_b1_ = nullptr;
+    MMPipeline* pso_gemv_bf16_mb_ = nullptr;
+    MMPipeline* pso_gemv_bf16_f32_mb_ = nullptr;
+    MMPipeline* pso_gemv_bf16_m8_2r_ = nullptr;
+    MMPipeline* pso_gemv_bf16_f32_m8_2r_ = nullptr;
+    MMPipeline* pso_router_sk_ = nullptr;
+    MMPipeline* pso_router_topk_ = nullptr;
+    MMPipeline* pso_router_balance_ = nullptr;
+    MMPipeline* pso_ep_buckets_ = nullptr;
+    MMPipeline* pso_moe_up_b1_ = nullptr;
+    MMPipeline* pso_moe_dn_b1_ = nullptr;
+    MMPipeline* pso_moe_comb_b1_ = nullptr;
+    MMPipeline* pso_moe_ver_up_ = nullptr;
+    MMPipeline* pso_moe_ver_dn_ = nullptr;
+    MMPipeline* pso_moe_comb_mb_ = nullptr;
+    MMPipeline* pso_moe_comb_mb_bf16_ = nullptr;
+    MMPipeline* pso_topk_local_ = nullptr;
+    MMPipeline* pso_gemm_nax_ = nullptr;
+    MMPipeline* pso_gemm_f32_nax_ = nullptr;
+    MMPipeline* pso_gemm_16x32_ = nullptr;
+    MMPipeline* pso_gemm_f32_16x32_ = nullptr;
+    MMPipeline* pso_gemm_16x64_sk4_ = nullptr;
+    MMPipeline* pso_reduce_sk4_bf16_ = nullptr;
+    MMPipeline* pso_reduce_sk4_f32_ = nullptr;
+    MMPipeline* pso_gemm_f32_16x64_ = nullptr;
+    MMPipeline* pso_flash_prefill_ = nullptr;
+    MMPipeline* pso_moe_prefill_nax_ = nullptr;
+    MMPipeline* pso_kv_compact_ = nullptr;
+    MMPipeline* pso_aux_compact_ = nullptr;
+};
+
+} // namespace ergo

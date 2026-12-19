@@ -18,10 +18,11 @@ PEER_DRAFT_MODEL="${PEER_DRAFT_DIR:-$DRAFT_MODEL}"
 SPEC_K="${ERGO_SPEC_K:-8}"
 SPEC_CONF="${ERGO_SPEC_CONF:-0.25}"
 SPEC_TREE="${ERGO_SPEC_TREE:-12}"
-SPEC_TREE_THRESH="${ERGO_SPEC_TREE_THRESH:-0.08}"
-EP_REP="${ERGO_EP_REP:-4}"
+SPEC_TREE_THRESH="${ERGO_SPEC_TREE_THRESH:-0.10}"
+EP_REP="${ERGO_EP_REP:-24}"
 HOT_EXPERTS="${ERGO_HOT_EXPERTS:-$D/configs/hot_experts_ergo.json}"
-CHUNK_SIZE="${ERGO_CHUNK:-3072}"
+CHUNK_SIZE="${ERGO_CHUNK:-4096}"
+SLOTS="${ERGO_SLOTS:-4}"
 DRAFT_LM_Q4="${ERGO_DRAFT_LM_Q4:-1}"
 PORT="${PORT:-${ERGO_METAL_PORT:-8092}}"
 RDMA_PORT="${RDMA_PORT:-${ERGO_RDMA_PORT:-52559}}"
@@ -110,7 +111,7 @@ do_start() {
   fi
   nohup "$BIN" serve \
     --model "$MODEL" --metallib "$MLIB" \
-    --chunk "$CHUNK_SIZE" \
+    --chunk "$CHUNK_SIZE" --slots "$SLOTS" \
     ${ep_args[@]+"${ep_args[@]}"} \
     ${draft_args[@]+"${draft_args[@]}"} \
     --rank 0 --world 2 --peer-ip "$PEER_IP" --rdma-port "$RDMA_PORT" \
@@ -130,8 +131,14 @@ do_start() {
   if [[ $EP_REP -gt 0 ]]; then
     ep_str="--ep-rep $EP_REP --hot-experts '$PEER_HOT_EXPERTS'"
   fi
+  local peer_env=""
+  for ev in ERGO_RDMA_STREAM ERGO_PIPE_CB ERGO_SPIN_WAIT_MS ERGO_RUNTIME_METAL ERGO_SPLIT_BANKS ERGO_KA_MS ERGO_SK4_BN32 ERGO_LOCAL_DRAFT ERGO_WARM_LAYERS ERGO_PLD ERGO_PREFILL_EP_BAL; do
+    if [[ -n "${!ev:-}" ]]; then
+      peer_env+="$ev='${!ev}' "
+    fi
+  done
   nohup ssh -o BatchMode=yes -o ServerAliveInterval=15 "$TOPS" \
-    "'$PEER_BIN' serve --model '$PEER_MODEL' --metallib '$PEER_MLIB' --chunk $CHUNK_SIZE $ep_str $draft_str --rank 1 --world 2 --peer-ip '$PEER_IP' --rdma-port $RDMA_PORT --rdma-dev0 '$DEV0' --rdma-dev1 '$DEV1' --rdma-dev2 '$DEV2' --rdma-dev3 '$DEV3' --model-id Ergo ${extra[*]+"${extra[*]}"}" \
+    "${peer_env}'$PEER_BIN' serve --model '$PEER_MODEL' --metallib '$PEER_MLIB' --chunk $CHUNK_SIZE --slots $SLOTS $ep_str $draft_str --rank 1 --world 2 --peer-ip '$PEER_IP' --rdma-port $RDMA_PORT --rdma-dev0 '$DEV0' --rdma-dev1 '$DEV1' --rdma-dev2 '$DEV2' --rdma-dev3 '$DEV3' --model-id Ergo ${extra[*]+"${extra[*]}"}" \
     > logs/rank1.log 2>&1 < /dev/null &
   echo $! > "$PID1"
 
@@ -238,7 +245,7 @@ bench|spec-bench|stage0-probe|calibrate-hot-experts)
     extra_r0+=(--draft-model "$DRAFT_MODEL")
     extra_r1+=(--draft-model "$PEER_DRAFT_MODEL")
   fi
-  if [[ "$subcmd" == "calibrate-hot-experts" ]]; then
+  if [[ "$subcmd" == "calibrate-hot-experts" || "$subcmd" == "spec-bench" ]]; then
     extra_r0+=(--hot-experts "$HOT_EXPERTS")
     extra_r1+=(--hot-experts "$PEER_HOT_EXPERTS")
   fi
@@ -247,7 +254,13 @@ bench|spec-bench|stage0-probe|calibrate-hot-experts)
     ${extra_r0[@]+"${extra_r0[@]}"} ${local_args[@]+"${local_args[@]}"} &
   p0=$!
   sleep 0.5
-  ssh -o BatchMode=yes "$TOPS" "'$PEER_BIN' $subcmd --model '$PEER_MODEL' --metallib '$PEER_MLIB' --rank 1 --world 2 --peer-ip '$PEER_IP' --rdma-port $RDMA_PORT --rdma-dev0 '$DEV0' --rdma-dev1 '$DEV1' --rdma-dev2 '$DEV2' --rdma-dev3 '$DEV3' ${extra_r1[*]+"${extra_r1[*]}"} ${local_args[*]+"${local_args[*]}"}" &
+  local_peer_env=""
+  for ev in ERGO_RDMA_STREAM ERGO_PIPE_CB ERGO_SPIN_WAIT_MS ERGO_RUNTIME_METAL ERGO_SPLIT_BANKS ERGO_KA_MS ERGO_SK4_BN32 ERGO_LOCAL_DRAFT ERGO_WARM_LAYERS ERGO_PLD ERGO_PREFILL_EP_BAL; do
+    if [[ -n "${!ev:-}" ]]; then
+      local_peer_env+="$ev='${!ev}' "
+    fi
+  done
+  ssh -o BatchMode=yes "$TOPS" "${local_peer_env}'$PEER_BIN' $subcmd --model '$PEER_MODEL' --metallib '$PEER_MLIB' --rank 1 --world 2 --peer-ip '$PEER_IP' --rdma-port $RDMA_PORT --rdma-dev0 '$DEV0' --rdma-dev1 '$DEV1' --rdma-dev2 '$DEV2' --rdma-dev3 '$DEV3' ${extra_r1[*]+"${extra_r1[*]}"} ${local_args[*]+"${local_args[*]}"}" &
   p1=$!
   wait "$p0"; rc0=$?
   wait "$p1"; rc1=$?

@@ -1,7 +1,11 @@
 #pragma once
 #include <cstdint>
 #include <cstdio>
+#include <list>
+#include <mutex>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 #include <sentencepiece_processor.h>
 
@@ -40,11 +44,33 @@ public:
     }
 
     std::vector<uint32_t> encode_text(const std::string& text) const {
+        static constexpr size_t LRU_CAP = 256;
+        static constexpr size_t MAX_CACHE_BYTES = 262144;
+        if (!text.empty() && text.size() <= MAX_CACHE_BYTES) {
+            std::lock_guard<std::mutex> lk(lru_mu_);
+            auto it = lru_map_.find(text);
+            if (it != lru_map_.end()) {
+                lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+                return it->second->second;
+            }
+        }
         std::vector<int> ids;
         auto st = sp_.Encode(text, &ids);
         (void)st;
         std::vector<uint32_t> out(ids.size());
         for (size_t i = 0; i < ids.size(); ++i) out[i] = (uint32_t)ids[i];
+        if (!text.empty() && text.size() <= MAX_CACHE_BYTES) {
+            std::lock_guard<std::mutex> lk(lru_mu_);
+            auto it = lru_map_.find(text);
+            if (it == lru_map_.end()) {
+                if (lru_list_.size() >= LRU_CAP) {
+                    lru_map_.erase(lru_list_.back().first);
+                    lru_list_.pop_back();
+                }
+                lru_list_.emplace_front(text, out);
+                lru_map_[lru_list_.front().first] = lru_list_.begin();
+            }
+        }
         return out;
     }
 
@@ -149,6 +175,9 @@ public:
 
 private:
     sentencepiece::SentencePieceProcessor sp_;
+    mutable std::mutex lru_mu_;
+    mutable std::list<std::pair<std::string, std::vector<uint32_t>>> lru_list_;
+    mutable std::unordered_map<std::string, std::list<std::pair<std::string, std::vector<uint32_t>>>::iterator> lru_map_;
 };
 
 // Streaming state machine matching vLLM's ErgoParser (vllm/parser/ergo.py):

@@ -24,7 +24,10 @@ build/kernels_prefill.air: metal/kernels_prefill.metal metal/common.metal | buil
 build/kernels_dspark.air: metal/kernels_dspark.metal metal/common.metal | build
 	$(METAL) -c metal/kernels_dspark.metal -o $@
 
-build/ergo.metallib: build/kernels_ergo.air build/kernels_prefill.air build/kernels_dspark.air
+build/kernels_r2.air: metal/kernels_r2.metal metal/common.metal | build
+	$(METAL) -c metal/kernels_r2.metal -o $@
+
+build/ergo.metallib: build/kernels_ergo.air build/kernels_prefill.air build/kernels_dspark.air build/kernels_r2.air
 	$(METALLIB) $^ -o $@
 
 build/metal_bridge.o: native/metal_bridge.mm native/metal_bridge.h | build

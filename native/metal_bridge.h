@@ -95,6 +95,14 @@ int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing);
 // Async submit + separate wait (for overlapping CPU/RDMA work)
 uint64_t mm_cmd_submit_async(MMContext* ctx);
 int mm_cmd_wait_ticket(MMContext* ctx, uint64_t ticket);
+
+// 1-Ahead GPU-side MTLSharedEvent pipelining (zero Metal commit latency behind RDMA!)
+uint64_t mm_alloc_gpu_ticket(MMContext* ctx);
+uint64_t mm_alloc_cpu_ticket(MMContext* ctx);
+void mm_cmd_submit_pipelined(MMContext* ctx, uint64_t wait_cpu_val, uint64_t signal_gpu_val);
+int mm_wait_gpu_event(MMContext* ctx, uint64_t target);
+void mm_signal_cpu_event(MMContext* ctx, uint64_t val);
+
 // Pin thread/process to Apple Silicon USER_INTERACTIVE QoS (prevents background/SSH E-core throttling)
 void mm_set_qos_interactive(void);
 

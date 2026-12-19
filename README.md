@@ -1,34 +1,35 @@
 # `ergo-metal` — Bare-Metal Metal 4.1 + Quad-Rail TB5 RDMA Engine for Amazon Ergo (1.1T / 55B Active)
 
-A standalone, zero-Python-runtime **C++20 / Objective-C++ / Metal 4.1 (NAX) / `libibverbs`** distributed inference engine and OpenAI-compatible HTTP/SSE server for **[`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo)** (1.1 trillion total / 55 billion active MXFP4 MoE) with lossless **[`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark)** speculative Markov tree decoding across **dual 512 GB Apple M5 Ultra Mac Studios**.
+A standalone, zero-Python-runtime **C++20 / Objective-C++ / Metal 4.1 (NAX) / `libibverbs`** distributed inference engine and OpenAI + Anthropic-compatible HTTP/SSE server for **[`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo)** (1.1 trillion total / 55 billion active MXFP4 MoE) with lossless **[`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark)** speculative Markov tree decoding and 4-slot continuous batching across **dual 512 GB Apple M5 Ultra Mac Studios**.
 
-**100% Lossless Quality:** Official MXFP4 routed-expert weights, BF16 dense/attention/shared/LM-head weights, FP32 embeddings/norms/residual stream, BF16 KV cache, and mathematically lossless speculative tree verification (exact greedy + SpecInfer/Sequoia sequential residual tree rejection sampling).
+**100% Lossless Quality:** Official MXFP4 routed-expert weights, BF16 dense/attention/shared/LM-head weights, FP32 embeddings/norms/residual stream, BF16 KV cache, and mathematically lossless speculative tree verification (`32/32 BIT-EXACT` greedy parity + SpecInfer/Sequoia sequential residual tree rejection sampling).
 
 ---
 
-## Headline Results (v3.0.0 Qualified — Dual 512 GB Apple M5 Ultra Mac Studios)
+## Headline Results (`v4.0.0` Move 37 Round 2 Qualified — Dual 512 GB Apple M5 Ultra Mac Studios)
 
-| Metric | `mlx-lm` Baseline (TP=2) | `ergo-metal` v1.0.0 | `ergo-metal` v2.0.0 | **`ergo-metal` v3.0.0** | Speedup vs MLX |
-|---|---:|---:|---:|---:|---:|
-| **`c1` Decode Median (`T=0.6`, 6-prompt)** | 14.59 tok/s *(T=0)* | 23.89 tok/s | 25.73 tok/s | **29.03 tok/s** *(24.64–44.20)* | **1.99×** |
-| **`c1` Math Decode (`T=0.0`)** | 14.59 tok/s | — | 43.42 tok/s | **46.48 tok/s** *(spec-bench **49.95**)* | **3.19×** |
-| **`c1` Code Decode (`T=0.0` / `T=0.6`)** | 14.59 tok/s | 27.39 tok/s | 33.07 tok/s | **32.67 / 35.32 tok/s** | **2.24× – 2.42×** |
-| **Short-Prompt Median TTFT (~80 tok)** | 523.1 ms | 266.8 ms | 258.6 ms | **256.4 ms** | **2.04×** |
-| **Cold 1.8K Prefill (`1,865` real tok)** | 545.1 tok/s | 719.2 tok/s | 725.4 tok/s | **921.0 tok/s** | **1.69×** |
-| **Cold 7.2K Prefill (`7,241` real tok)** | 544.2 tok/s | 883.0 tok/s | 705.2 tok/s | **928.6 tok/s** *(raw **976.1**)* | **1.71×** |
-| **Warm 7.2K Prefix TTFT (`7,240` cached)** | 146.8 ms | 139.3 ms | 88.3 ms | **89.1 ms** | **1.65×** |
-| **35K Needle Prefill / Decode (3/3 PASS)** | — | — | PASS | **806.2 tok/s / 33.23 tok/s** | 3/3 verbatim |
-| **62.5K Needle Prefill / Decode (3/3 PASS)** | — | PASS | PASS | **691.2 tok/s / 32.32 tok/s** | **4.19×** vs v2 decode |
-| **Cold Startup Wall-Clock** | ~60.0 s | 36.0 s | 42.0 s | **28.4 s** *(21.2 s weight load)* | **2.11×** |
-| **Peak Unified Memory / Swap** | 312.9 GiB / 620 MiB | 316.4 GiB | 315.9 GiB | **323.7 GiB / 37.5 MiB** | **0 `IOGPU` errors** |
+| Metric | `mlx-lm` Baseline (TP=2) | `ergo-metal` v3.0.0 (R1) | **`ergo-metal` v4.0.0 (R2)** | vs R1 / vs MLX |
+|---|---:|---:|---:|---:|
+| **`c1` Decode Median (`T=0.0`, 6-prompt)** | 14.59 tok/s | 27.31 tok/s | **30.26 tok/s** *(spec-bench **35.90** agg)* | **+10.8% / 2.07×** |
+| **`c1` Decode Median (`T=0.6`, 6-prompt)** | — | 29.03 tok/s | **30.20 tok/s** *(math **51.56**, sql **37.79**)* | **+4.0% / 3.54× math** |
+| **`c4` Concurrent Aggregate (`SLOTS=4`, `T=0.6` / `T=0.0`)** | N/A | N/A (`c1` only) | **38.45 / 35.53 tok/s** *(9.61 / 8.88 per stream)* | **NEW (2.64× vs MLX)** |
+| **Cold 1.8K Prefill (`1,865` real tok)** | 545.1 tok/s | 914.4 tok/s | **1,282.4 tok/s** | **+40.2% / 2.35×** |
+| **Cold 7.2K Prefill (`7,240` real tok)** | 544.2 tok/s | 928.6 tok/s | **1,366.5 tok/s** | **+47.2% / 2.51×** |
+| **Warm 7.2K Prefix TTFT (`7,238` cached)** | 146.8 ms | 101.9 ms | **85.1 ms** | **-16.5% / 1.72×** |
+| **Cold 16K Prefill / Warm 16K TTFT (`3/3` Needle PASS)** | — | — | **1,323.1 tok/s / 164.9 ms** | **3/3 verbatim** |
+| **Cold 32K Prefill / Warm 32K TTFT** | — | — | **1,261.9 tok/s / 262.8 ms** *(28.2 dec)* | **32K cached** |
+| **62.5K Needle Prefill / Decode (`3/3` PASS)** | — | 691.2 / 32.32 tok/s | **1,148.7 tok/s / 30.75 tok/s** | **+66.2% prefill** |
+| **117K Needle Prefill / Decode (`3/3` PASS)** | — | — | **989.1 tok/s / 29.59 tok/s** | **NEW (117K verbatim)** |
+| **Cold Startup Wall-Clock** | ~60.0 s | 28.4 s *(ep_rep=4)* | **35.6 s** *(31.8 s @ 10.74 GiB/s, ep_rep=24)* | **1.69× vs MLX** |
+| **Peak Unified Memory / RSS / Swap Growth** | 312.9 GiB / 620 MiB | 323.7 GiB | **377.3 GiB / 347.3 GiB RSS / 0.00 MB growth** | **0 `IOGPU` errors** |
 
 ---
 
 ## Target Hardware & Setup
 
-- **Compute Nodes:** 2× Apple Mac Studio with **Apple M5 Ultra** (80-core Metal 4.1 + NAX GPU, **990.7 GB/s** unified memory bandwidth each, **512 GB unified memory** per node = 1 TB pooled).
+- **Compute Nodes:** 2× Apple Mac Studio with **Apple M5 Ultra** (80-core Metal 4.1 + NAX GPU, **819–990 GB/s** unified memory bandwidth each, **512 GB unified memory** per node = 1 TB pooled).
 - **Interconnect:** **Quad-rail Thunderbolt 5 RDMA** (`libibverbs` `IBV_QPT_UC` across `rdma_en13` + `rdma_en4` + `rdma_en3` + `rdma_en2`).
-- **OS & Toolchain:** macOS 26.2+ / macOS 27+, Xcode Command Line Tools (`xcrun metal -std=metal4.1`, `clang++ -std=c++20`).
+- **OS & Toolchain:** macOS 26.2+ / macOS 27+, CommandLineTools (`clang++ -std=c++20`) — **Zero-Xcode runtime Metal 4.1 compilation (`ERGO_RUNTIME_METAL=1`)** supported natively on Rank 1 (`tops-mac-studio`) without Xcode installed!
 
 ---
 
@@ -36,7 +37,7 @@ A standalone, zero-Python-runtime **C++20 / Objective-C++ / Metal 4.1 (NAX) / `l
 
 | Role | Hugging Face Repository | Footprint |
 |---|---|---|
-| **Target Model (MXFP4 MoE + BF16 Dense)** | [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) | ~303 GiB/Mac (TP=2 + EP=2) |
+| **Target Model (MXFP4 MoE + BF16 Dense)** | [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) | ~342 GiB/Mac (TP=2 + EP=2 + `ep_rep=24`) |
 | **Speculative Drafter (DSpark 3.24B)** | [`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark) | 6.48 GB BF16 (~2.4 GiB/Mac load-time Q4_H16) |
 
 ```bash
@@ -48,52 +49,24 @@ hf download Amazon-FMR/Ergo-dspark --local-dir "$HOME/models/Ergo-dspark"
 
 ---
 
-## What Changes Were Made & Metrics Optimized
+## What Changed in `v4.0.0` (Move 37 Round 2)
 
-1. **Hybrid TP=2 + EP=2 + Quad-Rail TB5 RDMA (`src/engine.hpp`, `native/rdma_transport.c`):**
-   - TP=2 across Attention (`32` Q / `4` KV heads/Mac), L0 Dense ReLU² FFN, Shared Experts, vocab-sharded FP32 embeddings & `lm_head` (`131,072` rows/Mac).
-   - EP=2 across 256 routed MXFP4 experts (`128` home + `4` Move-2 calibrated hot-replicated experts/Mac via `--ep-rep 4`, bit-exact `max_diff = 0.000000`), fusing routed + shared outputs into a single combined quad-rail TB5 RDMA AllReduce per layer.
-2. **3-Bank Split-Queue Residency + `< 2 µs` `MTLSharedEvent` Spin-Wait (`native/metal_bridge.mm`, `src/arena.hpp`):**
-   - Strictly disjoint weight banks (`bank 0`: `L0..31` ~152 GiB; `bank 1`: `L32..63` ~152 GiB; `bank 2`: `Ergo-dspark` ~2.4 GiB), keeping every command queue strictly `< 240 GiB` (zero `IOGPU FAILED To Free` errors on both Studios) and cutting cold load to **21.2 s** via 16 KiB Direct-DMA `F_NOCACHE` pread.
-3. **Zero-Backbone-Cost `VanillaMarkov` Speculative Tree (`src/dspark.hpp`, `metal/kernels_dspark.metal`):**
-   - Runs the 5-layer Q4_H16 draft backbone + Q4 draft `lm_head` **once** (`B=8`), then attaches rank-2/3 `VanillaMarkov` side branches + depth-2/3 continuations (`--spec-tree 12 --spec-tree-thresh 0.08`) for `+0.1 ms` draft cost, with race-free in-place winning-path KV compaction (`max_diff = 0.000000`) and exact greedy + SpecInfer/Sequoia stochastic rejection sampling.
-4. **Adaptive Chunked Prefill (`--chunk 3072`) + `BQ=32` FlashPrefill v2 + `BK=32` 4-SG MXFP4 NAX:**
-   - Adaptive chunk tapering (`3072 → 2048 → 1536`) lifts 7.2K prefill to **928.6 tok/s** (raw **976.1 tok/s**) and 62.5K needle decode to **32.32 tok/s** (**4.19×** faster than v2.0.0 at 62.5K!).
-
----
-
-## How We Did It & Skills Used
-
-- **[`inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill):** Roofline modeling (`THEORY.md`), structured experiment ledger (`ledger.jsonl`, `best-config.json`), 7/7 GPU parity suite (`tools/test_gpu_parity.py`), and 35K/62.5K needle qualification (`tools/test_needle_32k.py`).
-- **[`move-37`](https://github.com/DannyMac180/skills/tree/main/move-37)** ([Attention Heads](https://www.attentionheads.ai/move-37)): Unlocked the **Zero-Backbone-Cost `VanillaMarkov` Speculative Tree**, **3-Bank Split-Queue Residency**, and **Zero-RDMA Hot-Expert Replication (`--ep-rep 4`)**.
-- **`tbcp`:** Native macOS Thunderbolt 5 RDMA transfer and diagnostics (`tbcp doctor` / `tbcp bench`) for moving 600+ GB checkpoints across Mac Studios at 9+ GB/s.
-
----
-
-## Self-Contained Recreation Prompt
-
-Want to recreate `ergo-metal` from scratch on your own dual Mac Studios? Paste this prompt into your coding agent:
-
-```text
-Build a zero-Python-runtime C++20 / Objective-C++ / Metal 4.1 (NAX) / quad-rail macOS Thunderbolt 5 RDMA
-(`libibverbs`) distributed inference server for `Amazon-FMR/Ergo` (1.1T total / 55B active MXFP4 MoE,
-64 layers, 256 routed experts + shared expert, vocab 262,144) plus lossless `Amazon-FMR/Ergo-dspark`
-speculative decoding across two 512 GB Apple M5 Ultra Mac Studios.
-
-Requirements:
-1. Preserve 100% lossless target precision: official MXFP4 routed experts, BF16 dense/attention/shared/lm_head,
-   FP32 embeddings/norms/residual, BF16 KV cache, and exact greedy + SpecInfer/Sequoia tree rejection sampling.
-2. Implement hybrid TP=2 (Attention, L0 Dense, Shared Expert, vocab-sharded embeddings & lm_head) + EP=2
-   (128 home + 4 calibrated replicated hot experts/Mac) over quad-rail TB5 RDMA (`IBV_QPT_UC`) with a dedicated
-   control QP and 0% idle CPU on Rank 1.
-3. Implement 3-Bank Split-Queue Metal 4.1 residency (`< 160 GiB/bank`, 0 IOGPU FAILED To Free errors) with
-   < 2 us MTLSharedEvent spin-wait and Direct-DMA F_NOCACHE loading (< 30 s total startup).
-4. Quantize `Ergo-dspark` at load to Q4_H16 + INT8 Markov W2, fuse single-pass Markov top-4, and build a
-   zero-backbone-cost 12-node VanillaMarkov speculative tree with race-free in-place winning-path KV compaction.
-5. Expose `/v1/chat/completions`, `/v1/completions`, `/v1/models`, and `/health` with reasoning & tool-call parsing.
-6. Hill-climb with roofline ceilings and a ledger until T=0.6 c1 >= 29 tok/s, math >= 46 tok/s, 7.2K prefill >= 920 tok/s,
-   and 35K & 62.5K 3/3 verbatim needle tests pass at > 32 tok/s decode.
-```
+1. **Wave 1 — Single-Bank Residency + `NSActivityLatencyCritical` + Zero-Xcode Runtime Metal 4.1 (`native/metal_bridge.{h,mm}`, `src/engine.hpp`):**
+   - Replaced 3-bank split queues with **Single-Bank Residency** by default to eliminate macOS desktop `iogpu.dynamic_lwm` bank-switch evictions, added `NSActivityLatencyCritical`, mutex-guarded idle residency keepalive, 12-thread Direct-DMA `F_NOCACHE` loader, and runtime Metal 4.1 compilation fallback (`ERGO_RUNTIME_METAL=1`) verified live on CommandLineTools-only `tops-mac-studio`.
+2. **Wave 2 — Prefill Super-Kernels + Zero-RSS `CHUNK=4096` Pool A/B Aliasing (`metal/kernels_r2.metal`, `src/engine.hpp`):**
+   - **Direct-Gather `BM=128 BN=64(32G+32U) BK=128` Padded `Ws[64×136]` 8-SG MXFP4 MoE** (`moe_build_ep_buckets_128_r2`, `moe_mxfp4_up_seg128_r2`, `moe_mxfp4_dn_seg128_r2`).
+   - **`BQ=64 BK=64` Direct-KV + Direct-Q 8-SG `FlashPrefill v4`** (`flash_prefill_gqa_d128_v4_r2`) + **`64×128` Swizzled BF16 NAX** (`gemm_bf16_nax_swiz_64x128_r2`) + **Hoisted-LUT Unpack-Once MXFP4 Verify** (`moe_mxfp4_verify_{up,down}_r2`).
+   - Pool A/B scratch aliasing raises chunk size from `3072 → 4096` with zero extra RSS.
+3. **Wave 3 — Zero-Copy `12 MiB` Prefill RDMA + Zero-Barrier Ping-Pong Streamed Decode/Verify RDMA + 1-Ahead Event Pipelining (`native/rdma_transport.{h,c}`, `src/engine.hpp`):**
+   - **Slot 0 (`132 MiB`, `11 × 12 MiB` sub-MRs):** Zero-copy `B=4096` `rdma_zc_exchange` (`3 MiB/rail`, `52.9 GB/s` bidir observed on Attn) with GPU-fused `post_norm_residual_next_norm_zc_r2` and `moe_finalize_residual_next_norm_{bf16,f32}_zc_r2`.
+   - **Slot 1 (`12 MiB`):** Dual-size zero-barrier ping-pong streamed RDMA (`rdma_stream_begin_dual`, `rdma_stream_exchange_only`, `rdma_stream_repost_recv`) collapsing **126 per-layer barriers → 1 barrier**, paired with 1-ahead GPU-side `MTLSharedEvent` command-buffer pipelining across `L1..L63`.
+4. **Wave 4 — Multi-Slot Continuous Batching (`SLOTS=4`) + Fused Q8 Markov Top-64 + Anthropic `/v1/messages` + LRU Tokenizer (`src/server.hpp`, `src/dspark.hpp`, `src/tokenizer.hpp`):**
+   - 4-slot multi-stream KV cache + lockstep `DECODE_BATCH` scheduler + zero-branch 2-row/SG **`gemv_bf16_m4_2r_r2`** (`38.45 tok/s` aggregate at `c4 T=0.6`, `35.53 tok/s` at `c4 T=0.0`).
+   - Single-pass `dspark_markov_top64_phase2_r2` eliminates `s_step_logits_` DRAM round-trips for `T>0`, `k_out=1` greedy fast path, 256-entry turn-boundary LRU tokenizer cache, and full **Anthropic `/v1/messages`** (non-streaming + SSE) alongside OpenAI `/v1/chat/completions` & `/v1/completions`.
+5. **Wave 5 — Move 37 Structural Breakthroughs:**
+   - **Move 37B (`ERGO_PLD=1`):** Zero-cost deterministic 6-gram Prompt-Lookup Hybrid running identically on both ranks (`0` RDMA, `< 5 µs` scan, `0.00 ms` draft on hit, 100% lossless greedy).
+   - **Move 37C (`router_ep_balance_prefill_r2`):** Zero-RDMA Whole-Expert Prefill EP Load Balancing using the 24 already-resident hot-replicated experts (`--ep-rep 24`), preserving `BM=128` NAX tile density and lifting 7.2K prefill to **1,366.5 tok/s** (`+47.2%` vs R1) and 62.5K prefill to **1,148.7 tok/s** (`+66.2%` vs R1).
+   - **Move 37D (`dspark_rms_norm_zc_r2` + TP=2 Zero-Barrier Ping-Pong Streamed + 1-Ahead Pipelined DSpark):** Collapses all 10 draft AllReduces across 5 layers into 1 barrier while retaining full `1,638 GB/s` dual-Mac memory bandwidth (`draft_ms = 5.3–7.67 ms/cyc`, `6.2%` of cycle), plus tuned `--spec-tree-thresh 0.10` (`spec-bench` `35.90 tok/s agg`, `math 51.56 tok/s` live HTTP). *(Move 37A `ERGO_LOCAL_DRAFT=1` was A/B tested and rejected as default because `2.38 GiB` Q4 DSpark is bandwidth-bound and faster TP=2; kept opt-in.)*
 
 ---
 
@@ -114,6 +87,8 @@ See the complete guide in **[`docs/TB5_RDMA_SETUP.md`](docs/TB5_RDMA_SETUP.md)**
 PEER_HOST=mac-rank1 ./em sync
 ```
 
+*(Rank 1 does **not** need Xcode; pass `ERGO_RUNTIME_METAL=1` to compile Metal 4.1 kernels at runtime from `metal/*.metal` using CommandLineTools only.)*
+
 ### 2. Start the Dual-Mac Server
 
 ```bash
@@ -123,8 +98,6 @@ DRAFT_DIR="$HOME/models/Ergo-dspark" \
 ./em start
 ```
 
-*(You can also run `./start.sh`, which forwards directly to `./em`.)*
-
 ### Environment Variables
 
 | Variable | Default | Description |
@@ -133,15 +106,19 @@ DRAFT_DIR="$HOME/models/Ergo-dspark" \
 | `PEER_ROOT` / `ERGO_PEER_ROOT` | `$HOME/ergo-metal` | Remote directory on Rank 1 |
 | `MODEL_DIR` / `ERGO_MODEL` | `$HOME/models/Ergo` | `Amazon-FMR/Ergo` directory on Rank 0 |
 | `PEER_MODEL_DIR` | *(same as `MODEL_DIR`)* | `Amazon-FMR/Ergo` directory on Rank 1 |
-| `DRAFT_DIR` / `ERGO_DRAFT_MODEL` | `$HOME/models/Ergo-dspark` | `Ergo-dspark` directory (set `""` to disable spec decode) |
+| `DRAFT_DIR` / `ERGO_DRAFT_MODEL` | `$HOME/models/Ergo-dspark` | `Ergo-dspark` directory (`ERGO_DRAFT_MODEL=""` disables spec decode) |
 | `PEER_DRAFT_DIR` | *(same as `DRAFT_DIR`)* | `Ergo-dspark` directory on Rank 1 |
 | `PORT` / `ERGO_METAL_PORT` | `8092` | HTTP API port |
 | `RDMA_PORT` / `ERGO_RDMA_PORT` | `52559` | RDMA handshake TCP port |
 | `RANK0_IP` / `ERGO_PEER_IP` | `192.168.0.1` | Rank 0 Thunderbolt Bridge IPv4 |
 | `RDMA_DEV0..3` | `rdma_en13, rdma_en4, rdma_en3, rdma_en2` | Active RDMA HCA device names |
+| `ERGO_SLOTS` | `4` | Concurrent continuous-batching KV cache slots |
+| `ERGO_CHUNK` | `4096` | Prefill chunk size (Pool A/B aliased) |
+| `ERGO_EP_REP` | `24` | Calibrated hot-replicated MXFP4 experts/Mac |
 | `ERGO_SPEC_K` / `ERGO_SPEC_CONF` | `8` / `0.25` | Max speculative width & adaptive confidence cutoff |
-| `ERGO_SPEC_TREE` / `ERGO_SPEC_TREE_THRESH` | `12` / `0.08` | Markov speculative tree node budget & branch threshold |
-| `ERGO_EP_REP` / `ERGO_CHUNK` | `4` / `3072` | Replicated hot experts & prefill chunk size |
+| `ERGO_SPEC_TREE` / `ERGO_SPEC_TREE_THRESH` | `12` / `0.10` | Markov speculative tree node budget & branch threshold |
+| `ERGO_RUNTIME_METAL` | `0` | Set to `1` for Zero-Xcode runtime Metal 4.1 `.metal` compilation |
+| `ERGO_PLD` / `ERGO_PREFILL_EP_BAL` | `1` / `1` | Move 37B 6-gram Prompt Lookup / Move 37C Prefill EP balancing |
 | `SKIP_CONFLICT_CHECK` | `0` | Set to `1` when managed by an external orchestrator |
 
 ### 3. API Usage Examples
@@ -161,9 +138,34 @@ curl -sN http://127.0.0.1:8092/v1/chat/completions \
     "stream": true
   }'
 
+# Anthropic Messages API (streaming)
+curl -sN http://127.0.0.1:8092/v1/messages \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Ergo",
+    "max_tokens": 256,
+    "stream": true,
+    "messages": [{"role": "user", "content": "What is 17 * 19? Reply with only the number."}]
+  }'
+
 # Stop cleanly
 PEER_HOST=mac-rank1 ./em stop
 ```
+
+---
+
+## Acknowledgements & Credits
+
+`ergo-metal` builds upon, adapts, and benchmarks against pioneering open-source Apple Silicon, Metal 4.1 + NAX, and speculative decoding research from the community:
+
+- **Amazon Frontier Model Research** — [`Amazon-FMR/Ergo`](https://huggingface.co/Amazon-FMR/Ergo) and [`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark) model architectures, native MXFP4 weights, and DSpark Markov speculative drafter.
+- **`@LazyLocalLLM` (Loaf)** — [X post (M5 Ultra benchmarks)](https://x.com/LazyLocalLLM/status/2131403134408991219) and [`LazyLocalLLM/glm53-m5-ultra`](https://github.com/LazyLocalLLM/glm53-m5-ultra) (`engine/opt-v8b.patch`): directly inspired our `BM=128 BN=64 BK=128` padded `Ws[64×136]` threadgroup layout and direct-gather 8-SG MXFP4 MoE prefill super-kernels (`moe_mxfp4_up_seg128_r2`, `moe_mxfp4_dn_seg128_r2`).
+- **`@u1tra_instinct` (`drowzeys`)** — [`drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit`](https://github.com/drowzeys/keys-Apple-M5U-TF-Full-GLM5.3-MLX-4bit): upstream Apple M5 Ultra Metal/TensorFold MoE kernel design that `@LazyLocalLLM`'s patches built on.
+- **`@ashxhart` (Ash Hart) & TensorFold contributors** — TensorFold Apple Silicon Metal engine architecture underlying the upstream M5 Ultra work.
+- **Apple MLX Team** — [`ml-explore/mlx`](https://github.com/ml-explore/mlx): Metal 4.1 NAX reference kernels and ground-truth numerical parity verification (`tools/test_gpu_parity.py`).
+- **`bleugreen` & `jundot` (`oMLX` PR `#6203`)** — [`jundot/omlx#6203`](https://github.com/jundot/omlx/pull/6203): GPU batched candidate / top-k filtering design adapted here for single-pass fused `dspark_markov_top64_phase2_r2` and `T>0` candidate extraction.
+- **Speculative Decoding, Prompt Lookup & Attention Research** — [Leviathan, Kalman & Matias (2023)](https://arxiv.org/abs/2211.17192) and [Chen et al. (2023)](https://arxiv.org/abs/2302.01318) for exact lossless `T>0` rejection sampling; [SpecInfer (Miao et al., 2023)](https://arxiv.org/abs/2305.09781) and [Sequoia (Chen et al., 2024)](https://arxiv.org/abs/2402.12374) for lossless speculative tree verification; [Prompt Lookup Decoding (Saxena, 2023)](https://github.com/apoorvumang/prompt-lookup-decoding) for Move 37B zero-cost n-gram drafting; [FlashAttention-2 (Dao, 2023)](https://arxiv.org/abs/2307.08691) for `BQ=64 BK=64` Direct-KV `FlashPrefill v4`.
+- **Optimization Methodology & Skills** — [`inference-optimisation-skill`](https://github.com/sybil-solutions/inference-optimisation-skill) (roofline modeling, noise-controlled A/B hill-climbing, JSONL ledgers, live HTTP qualification gates) and [`move-37`](https://github.com/DannyMac180/skills/tree/main/move-37) ([Attention Heads](https://www.attentionheads.ai/move-37)), plus `tbcp` for native macOS Thunderbolt 5 RDMA transfers.
 
 ---
 

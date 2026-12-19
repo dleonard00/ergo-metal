@@ -78,16 +78,33 @@ public:
         rank_ = target.rank();
         world_size_ = target.world_size();
         rdma_ = target.rdma();
-        hq_loc_ = HQ_FULL / world_size_;
-        hk_loc_ = HK_FULL / world_size_;
-        i_loc_ = INTERMEDIATE_FULL / world_size_;
         v_full_ = target.cfg().vocab_size;
-        v_loc_ = target.weights().v_local;
         spec_k_ = std::max(1, std::min(BLOCK_SIZE, spec_k));
         conf_thresh_ = conf_thresh;
         draft_q4_ = draft_q4;
         draft_lm_q4_ = draft_lm_q4;
         draft_markov_q8_ = draft_markov_q8;
+
+        // Move 37A (opt-in via ERGO_LOCAL_DRAFT=1): Rank-0 Local Ergo-dspark + Rank-1 GPU keepalive.
+        // Default (false): Move 37D TP=2 Zero-Barrier Ping-Pong Streamed + 1-Ahead Pipelined Ergo-dspark
+        // (uses full 1,638 GB/s dual-Mac memory bandwidth with 1 barrier for all 10 AllReduces!)
+        local_rank0_ = (world_size_ == 2 && draft_q4_ && draft_lm_q4_ &&
+                        (std::getenv("ERGO_LOCAL_DRAFT") && std::atoi(std::getenv("ERGO_LOCAL_DRAFT")) == 1));
+        draft_stream_enabled_ = !(std::getenv("ERGO_DRAFT_STREAM") && std::atoi(std::getenv("ERGO_DRAFT_STREAM")) == 0);
+        warm_layers_ = 12;
+        if (const char* wl = std::getenv("ERGO_WARM_LAYERS")) {
+            warm_layers_ = std::max(0, std::min(32, std::atoi(wl)));
+        }
+        pld_enabled_ = !(std::getenv("ERGO_PLD") && std::atoi(std::getenv("ERGO_PLD")) == 0);
+
+        draft_ws_   = local_rank0_ ? 1 : world_size_;
+        draft_rank_ = local_rank0_ ? 0 : rank_;
+        hq_loc_ = HQ_FULL / draft_ws_;
+        hk_loc_ = HK_FULL / draft_ws_;
+        i_loc_  = INTERMEDIATE_FULL / draft_ws_;
+        v_loc_  = local_rank0_ ? v_full_ : target.weights().v_local;
+        anchor_emb_bf16_.resize((size_t)H, 0);
+        mask_emb_bf16_.resize((size_t)H, 0);
 
         auto mk = [&](const char* name) -> MMPipeline* {
             MMPipeline* p = mm_pipeline_create(ctx_, name);
@@ -96,6 +113,7 @@ public:
         };
         pso_embed_       = mk("dspark_embed_bf16");
         pso_rms_         = mk("dspark_rms_norm_bf16");
+        pso_rms_zc_      = mk("dspark_rms_norm_zc_r2");
         pso_ctx_kv_      = mk("dspark_ctx_kv_norm_rope_write");
         pso_blk_qk_rope_ = mk("dspark_qk_norm_neox_rope_blk");
         pso_attn_sk_     = mk("dspark_attn_d128_splitk");
@@ -105,43 +123,17 @@ public:
         pso_markov_t4p1_ = mk("dspark_markov_top4_phase1");
         pso_markov_t4p1_q8_ = mk("dspark_markov_top4_phase1_q8");
         pso_markov_t4p2_ = mk("dspark_markov_top4_phase2");
+        pso_markov_t64p2_ = mk("dspark_markov_top64_phase2_r2");
         pso_q4_m8_2r_    = mk("gemv_q4h16_m8_2r");
         pso_q4_f32_m8_2r_ = mk("gemv_q4h16_to_f32_m8_2r");
         pso_q4_mb_       = mk("gemv_q4h16_mb");
         pso_q4_f32_mb_   = mk("gemv_q4h16_to_f32_mb");
-        if (!pso_embed_ || !pso_rms_ || !pso_ctx_kv_ || !pso_blk_qk_rope_ ||
+        if (!pso_embed_ || !pso_rms_ || !pso_rms_zc_ || !pso_ctx_kv_ || !pso_blk_qk_rope_ ||
             !pso_attn_sk_ || !pso_attn_gqa8_sk_ || !pso_swiglu_ || !pso_markov_add_ ||
-            !pso_markov_t4p1_ || !pso_markov_t4p1_q8_ || !pso_markov_t4p2_ ||
+            !pso_markov_t4p1_ || !pso_markov_t4p1_q8_ || !pso_markov_t4p2_ || !pso_markov_t64p2_ ||
             !pso_q4_m8_2r_ || !pso_q4_f32_m8_2r_ || !pso_q4_mb_ || !pso_q4_f32_mb_) {
             return false;
         }
-
-        double t0 = now_s();
-        std::string st_path = draft_dir + "/model.safetensors";
-        SafetensorsIndex sf;
-        if (!sf.parse_shard_header(st_path)) {
-            fprintf(stderr, "[dspark] FATAL: cannot parse %s\n", st_path.c_str());
-            return false;
-        }
-        int fd = ::open(st_path.c_str(), O_RDONLY);
-        if (fd < 0) {
-            fprintf(stderr, "[dspark] FATAL: cannot open %s\n", st_path.c_str());
-            return false;
-        }
-        SafetensorsIndex::configure_direct_io(fd);
-        SafetensorsIndex::AlignedBounce bounce(4u * 1024u * 1024u);
-
-        auto find_t = [&](const std::string& name) -> const TensorInfo* {
-            auto it = sf.tensors.find(name);
-            return (it != sf.tensors.end()) ? &it->second : nullptr;
-        };
-        auto read_range = [&](const TensorInfo& ti, uint64_t rel_off, size_t nbytes, void* dst) -> bool {
-            return SafetensorsIndex::pread_exact(fd, dst, nbytes, ti.file_offset + rel_off, bounce);
-        };
-
-        // Exact-sized slab so we never waste wired GPU RAM in IOGPU ResidencySet
-        size_t est_slab = draft_q4_ ? (draft_lm_q4_ ? 2400ull : 1750ull) : 3600ull;
-        arena_ = new MetalArena(ctx_, est_slab * 1024ull * 1024ull);
 
         auto quantize_bf16_to_q4h16 = [](const uint16_t* src, size_t rows, size_t cols,
                                          uint8_t* dst_q, __fp16* dst_s) {
@@ -195,6 +187,53 @@ public:
             for (auto& th : ths) th.join();
         };
 
+        double t0 = now_s();
+
+        // Move 37A Rank 1 fast path: stream quantized Q4_H16 lm_head shard once to Rank 0 (~15 ms),
+        // allocate ZERO draft weights/KV/scratch on Rank 1 (-2.38 GiB RAM on Rank 1)!
+        if (local_rank0_ && rank_ == 1) {
+            size_t tv_loc = (size_t)target_->weights().v_local;
+            std::vector<uint8_t> tmp_q(tv_loc * ((size_t)H / 2));
+            std::vector<__fp16>  tmp_s(tv_loc * ((size_t)H / 16));
+            quantize_bf16_to_q4h16((const uint16_t*)target_->weights().lm_head.cpu_ptr,
+                                   tv_loc, (size_t)H, tmp_q.data(), tmp_s.data());
+            if (rdma_broadcast(rdma_, tmp_q.data(), tmp_q.size(), 1) != 0 ||
+                rdma_broadcast(rdma_, tmp_s.data(), tmp_s.size() * sizeof(__fp16), 1) != 0) {
+                fprintf(stderr, "[dspark] FATAL: rank 1 failed to stream Q4 lm_head to rank 0\n");
+                return false;
+            }
+            double dt = now_s() - t0;
+            fprintf(stderr, "[dspark] rank 1/2: Move 37A local-rank0 mode (0.00 GiB draft RAM, warm_layers=%d, pld=%d) in %.2f s\n",
+                    warm_layers_, pld_enabled_ ? 1 : 0, dt);
+            return true;
+        }
+
+        std::string st_path = draft_dir + "/model.safetensors";
+        SafetensorsIndex sf;
+        if (!sf.parse_shard_header(st_path)) {
+            fprintf(stderr, "[dspark] FATAL: cannot parse %s\n", st_path.c_str());
+            return false;
+        }
+        int fd = ::open(st_path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            fprintf(stderr, "[dspark] FATAL: cannot open %s\n", st_path.c_str());
+            return false;
+        }
+        SafetensorsIndex::configure_direct_io(fd);
+        SafetensorsIndex::AlignedBounce bounce(4u * 1024u * 1024u);
+
+        auto find_t = [&](const std::string& name) -> const TensorInfo* {
+            auto it = sf.tensors.find(name);
+            return (it != sf.tensors.end()) ? &it->second : nullptr;
+        };
+        auto read_range = [&](const TensorInfo& ti, uint64_t rel_off, size_t nbytes, void* dst) -> bool {
+            return SafetensorsIndex::pread_exact(fd, dst, nbytes, ti.file_offset + rel_off, bounce);
+        };
+
+        // Exact-sized slab so we never waste wired GPU RAM in IOGPU ResidencySet
+        size_t est_slab = local_rank0_ ? 4800ull : (draft_q4_ ? (draft_lm_q4_ ? 2400ull : 1750ull) : 3600ull);
+        arena_ = new MetalArena(ctx_, est_slab * 1024ull * 1024ull);
+
         auto alloc_and_quant_q4 = [&](const uint16_t* src, size_t rows, size_t cols, Slice& out_q, Slice& out_s) {
             out_q = arena_->alloc(rows * (cols / 2));
             out_s = arena_->alloc(rows * (cols / 16) * sizeof(__fp16));
@@ -214,17 +253,17 @@ public:
         };
 
         auto load_row_shard = [&](const std::string& name, size_t total_rows, size_t row_bytes) -> Slice {
-            size_t loc_rows = total_rows / (size_t)world_size_;
+            size_t loc_rows = total_rows / (size_t)draft_ws_;
             size_t bytes = loc_rows * row_bytes;
             Slice s = arena_->alloc(bytes);
             const auto* ti = find_t(name);
             if (!ti) { fprintf(stderr, "[dspark] FATAL: missing '%s'\n", name.c_str()); return {}; }
-            if (!read_range(*ti, (uint64_t)rank_ * bytes, bytes, s.cpu_ptr)) return {};
+            if (!read_range(*ti, (uint64_t)draft_rank_ * bytes, bytes, s.cpu_ptr)) return {};
             return s;
         };
 
         auto load_col_shard = [&](const std::string& name, size_t rows, size_t full_cols, size_t elem_bytes) -> Slice {
-            size_t loc_cols = full_cols / (size_t)world_size_;
+            size_t loc_cols = full_cols / (size_t)draft_ws_;
             Slice s = arena_->alloc(rows * loc_cols * elem_bytes);
             const auto* ti = find_t(name);
             if (!ti) { fprintf(stderr, "[dspark] FATAL: missing '%s'\n", name.c_str()); return {}; }
@@ -232,7 +271,7 @@ public:
             if (!read_range(*ti, 0, tmp.size(), tmp.data())) return {};
             size_t full_rb = full_cols * elem_bytes;
             size_t loc_rb = loc_cols * elem_bytes;
-            size_t col_off = (size_t)rank_ * loc_rb;
+            size_t col_off = (size_t)draft_rank_ * loc_rb;
             uint8_t* dst = (uint8_t*)s.cpu_ptr;
             for (size_t r = 0; r < rows; ++r) {
                 std::memcpy(dst + r * loc_rb, tmp.data() + r * full_rb + col_off, loc_rb);
@@ -267,20 +306,20 @@ public:
             if (!draft_q4_) {
                 lw.wqkv = arena_->alloc((q_rows + 2 * kv_rows) * rb);
                 uint8_t* qkv_dst = (uint8_t*)lw.wqkv.cpu_ptr;
-                if (!read_range(*tq, (uint64_t)rank_ * q_rows * rb, q_rows * rb, qkv_dst)) { ::close(fd); return false; }
-                if (!read_range(*tk, (uint64_t)rank_ * kv_rows * rb, kv_rows * rb, qkv_dst + q_rows * rb)) { ::close(fd); return false; }
-                if (!read_range(*tv, (uint64_t)rank_ * kv_rows * rb, kv_rows * rb, qkv_dst + (q_rows + kv_rows) * rb)) { ::close(fd); return false; }
+                if (!read_range(*tq, (uint64_t)draft_rank_ * q_rows * rb, q_rows * rb, qkv_dst)) { ::close(fd); return false; }
+                if (!read_range(*tk, (uint64_t)draft_rank_ * kv_rows * rb, kv_rows * rb, qkv_dst + q_rows * rb)) { ::close(fd); return false; }
+                if (!read_range(*tv, (uint64_t)draft_rank_ * kv_rows * rb, kv_rows * rb, qkv_dst + (q_rows + kv_rows) * rb)) { ::close(fd); return false; }
                 lw.wo     = load_col_shard(pfx + "self_attn.o_proj.weight", H, HQ_FULL * D, 2);
                 lw.w_gate = load_row_shard(pfx + "mlp.gate_proj.weight", INTERMEDIATE_FULL, H * 2);
                 lw.w_up   = load_row_shard(pfx + "mlp.up_proj.weight", INTERMEDIATE_FULL, H * 2);
                 lw.w_down = load_col_shard(pfx + "mlp.down_proj.weight", H, INTERMEDIATE_FULL, 2);
             } else {
-                // Keep tiny 16 MiB BF16 w_kv for fast NAX prefill inject_context; quantize full 5L backbone to Q4_H16!
+                // Keep tiny BF16 w_kv for fast NAX prefill inject_context; quantize full 5L backbone to Q4_H16!
                 std::vector<uint16_t> qkv_tmp((q_rows + 2 * kv_rows) * (size_t)H);
                 uint8_t* qkv_dst = (uint8_t*)qkv_tmp.data();
-                if (!read_range(*tq, (uint64_t)rank_ * q_rows * rb, q_rows * rb, qkv_dst)) { ::close(fd); return false; }
-                if (!read_range(*tk, (uint64_t)rank_ * kv_rows * rb, kv_rows * rb, qkv_dst + q_rows * rb)) { ::close(fd); return false; }
-                if (!read_range(*tv, (uint64_t)rank_ * kv_rows * rb, kv_rows * rb, qkv_dst + (q_rows + kv_rows) * rb)) { ::close(fd); return false; }
+                if (!read_range(*tq, (uint64_t)draft_rank_ * q_rows * rb, q_rows * rb, qkv_dst)) { ::close(fd); return false; }
+                if (!read_range(*tk, (uint64_t)draft_rank_ * kv_rows * rb, kv_rows * rb, qkv_dst + q_rows * rb)) { ::close(fd); return false; }
+                if (!read_range(*tv, (uint64_t)draft_rank_ * kv_rows * rb, kv_rows * rb, qkv_dst + (q_rows + kv_rows) * rb)) { ::close(fd); return false; }
                 lw.wkv_bf16 = arena_->alloc(2 * kv_rows * rb);
                 std::memcpy(lw.wkv_bf16.cpu_ptr, qkv_dst + q_rows * rb, 2 * kv_rows * rb);
                 alloc_and_quant_q4(qkv_tmp.data(), q_rows + 2 * kv_rows, (size_t)H, lw.wqkv_q, lw.wqkv_s);
@@ -288,11 +327,15 @@ public:
                 auto load_and_quant_col = [&](const std::string& name, size_t rows, size_t full_cols, Slice& oq, Slice& os) -> bool {
                     const auto* ti = find_t(name);
                     if (!ti) return false;
-                    size_t loc_cols = full_cols / (size_t)world_size_;
+                    size_t loc_cols = full_cols / (size_t)draft_ws_;
                     std::vector<uint16_t> full_b(rows * full_cols);
                     if (!read_range(*ti, 0, full_b.size() * 2, full_b.data())) return false;
+                    if (draft_ws_ == 1) {
+                        alloc_and_quant_q4(full_b.data(), rows, full_cols, oq, os);
+                        return true;
+                    }
                     std::vector<uint16_t> loc_b(rows * loc_cols);
-                    size_t c0 = (size_t)rank_ * loc_cols;
+                    size_t c0 = (size_t)draft_rank_ * loc_cols;
                     for (size_t r = 0; r < rows; ++r) {
                         std::memcpy(loc_b.data() + r * loc_cols, full_b.data() + r * full_cols + c0, loc_cols * 2);
                     }
@@ -302,9 +345,9 @@ public:
                 auto load_and_quant_row = [&](const std::string& name, size_t total_rows, size_t cols, Slice& oq, Slice& os) -> bool {
                     const auto* ti = find_t(name);
                     if (!ti) return false;
-                    size_t loc_rows = total_rows / (size_t)world_size_;
+                    size_t loc_rows = total_rows / (size_t)draft_ws_;
                     std::vector<uint16_t> loc_b(loc_rows * cols);
-                    if (!read_range(*ti, (uint64_t)rank_ * loc_rows * cols * 2, loc_b.size() * 2, loc_b.data())) return false;
+                    if (!read_range(*ti, (uint64_t)draft_rank_ * loc_rows * cols * 2, loc_b.size() * 2, loc_b.data())) return false;
                     alloc_and_quant_q4(loc_b.data(), loc_rows, cols, oq, os);
                     return true;
                 };
@@ -357,8 +400,29 @@ public:
         }
         // Optional draft-only Q4_H16 copy of target lm_head (target keeps exact BF16 lm_head!)
         if (draft_lm_q4_ && target_->weights().lm_head.cpu_ptr) {
-            alloc_and_quant_q4((const uint16_t*)target_->weights().lm_head.cpu_ptr,
-                               (size_t)v_loc_, (size_t)H, w_lm_q_, w_lm_s_);
+            if (local_rank0_) {
+                size_t tv_loc = (size_t)target_->weights().v_local;
+                size_t q_half = tv_loc * ((size_t)H / 2);
+                size_t s_half = tv_loc * ((size_t)H / 16) * sizeof(__fp16);
+                w_lm_q_ = arena_->alloc(q_half * 2);
+                w_lm_s_ = arena_->alloc(s_half * 2);
+                quantize_bf16_to_q4h16((const uint16_t*)target_->weights().lm_head.cpu_ptr,
+                                       tv_loc, (size_t)H, (uint8_t*)w_lm_q_.cpu_ptr, (__fp16*)w_lm_s_.cpu_ptr);
+                if (rdma_broadcast(rdma_, (uint8_t*)w_lm_q_.cpu_ptr + q_half, q_half, 1) != 0 ||
+                    rdma_broadcast(rdma_, (uint8_t*)w_lm_s_.cpu_ptr + s_half, s_half, 1) != 0) {
+                    fprintf(stderr, "[dspark] FATAL: rank 0 failed to recv Q4 lm_head shard from rank 1\n");
+                    ::close(fd);
+                    return false;
+                }
+            } else {
+                alloc_and_quant_q4((const uint16_t*)target_->weights().lm_head.cpu_ptr,
+                                   (size_t)v_loc_, (size_t)H, w_lm_q_, w_lm_s_);
+            }
+        }
+        // Pre-cache MASK_TOKEN_ID (4) BF16 embedding row on Rank 0 for zero-RDMA local drafting
+        if (local_rank0_ && target_->weights().tok_embeddings.cpu_ptr) {
+            const float* emb = (const float*)target_->weights().tok_embeddings.cpu_ptr + (size_t)MASK_TOKEN_ID * (size_t)H;
+            f32_to_bf16_rne(emb, mask_emb_bf16_.data(), (size_t)H);
         }
 
         // Confidence head (loaded on CPU in FP32 for <5 us early-exit scoring!)
@@ -387,7 +451,7 @@ public:
 
         // Draft scratchpad (supports ctx inject chunks up to 1024 + block B=8)
         size_t max_ctx_chunk = 1024;
-        s_ctx_fc_loc_   = arena_->alloc(max_ctx_chunk * (size_t)(H / world_size_) * 2);
+        s_ctx_fc_loc_   = arena_->alloc(max_ctx_chunk * (size_t)(H / draft_ws_) * 2);
         s_ctx_hidden_   = arena_->alloc(max_ctx_chunk * (size_t)H * 2);
         s_ctx_kv_       = arena_->alloc(max_ctx_chunk * (size_t)(2 * hk_loc_ * D) * 2);
         s_blk_toks_     = arena_->alloc(BLOCK_SIZE * 4);
@@ -411,20 +475,20 @@ public:
         mm_residency_commit(ctx_);
 
         double dt = now_s() - t0;
-        fprintf(stderr, "[dspark] rank %d/%d: loaded Ergo-dspark (%.2f GiB, K=%d, conf=%.2f, q4=%d, lm_q4=%d, mkv_q8=%d) in %.2f s\n",
+        fprintf(stderr, "[dspark] rank %d/%d: loaded Ergo-dspark (%.2f GiB, K=%d, conf=%.2f, q4=%d, lm_q4=%d, mkv_q8=%d, local_r0=%d, pld=%d) in %.2f s\n",
                 rank_, world_size_,
                 (double)arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0),
-                spec_k_, conf_thresh_, draft_q4_ ? 1 : 0, draft_lm_q4_ ? 1 : 0, draft_markov_q8_ ? 1 : 0, dt);
+                spec_k_, conf_thresh_, draft_q4_ ? 1 : 0, draft_lm_q4_ ? 1 : 0, draft_markov_q8_ ? 1 : 0,
+                local_rank0_ ? 1 : 0, pld_enabled_ ? 1 : 0, dt);
         return true;
     }
 
     void destroy() {
-        if (!arena_) return;
-        delete arena_; arena_ = nullptr;
+        if (arena_) { delete arena_; arena_ = nullptr; }
         MMPipeline** psos[] = {
-            &pso_embed_, &pso_rms_, &pso_ctx_kv_, &pso_blk_qk_rope_,
+            &pso_embed_, &pso_rms_, &pso_rms_zc_, &pso_ctx_kv_, &pso_blk_qk_rope_,
             &pso_attn_sk_, &pso_attn_gqa8_sk_, &pso_swiglu_, &pso_markov_add_,
-            &pso_markov_t4p1_, &pso_markov_t4p1_q8_, &pso_markov_t4p2_,
+            &pso_markov_t4p1_, &pso_markov_t4p1_q8_, &pso_markov_t4p2_, &pso_markov_t64p2_,
             &pso_q4_m8_2r_, &pso_q4_f32_m8_2r_, &pso_q4_mb_, &pso_q4_f32_mb_
         };
         for (auto** p : psos) { if (*p) { mm_pipeline_destroy(*p); *p = nullptr; } }
@@ -471,7 +535,7 @@ public:
         while (rem > 0) {
             int chunk = std::min(rem, target_->effective_chunk_size(pos));
             bool need_logits = (rem == chunk);
-            target_->forward_tokens(prompt.data() + pos, chunk, pos, need_logits ? 1 : 0);
+            target_->forward_tokens(prompt.data() + pos, chunk, pos, need_logits ? 1 : 0, nullptr, 0, nullptr, sp.temperature <= 0.0f);
             // Inject this chunk's captured [chunk, 5*8192] target hiddens into Draft KV cache!
             inject_context(target_->aux_concat_gpu(), chunk, pos);
             target_->append_cached_tokens(prompt.data() + pos, chunk);
@@ -487,9 +551,9 @@ public:
 
     // Inject N target context hiddens [N, 5*8192] BF16 at positions [pos_offset .. pos_offset + N - 1]
     void inject_context(uint64_t aux_concat_gpu, int N, int pos_offset) {
-        if (N <= 0) return;
+        if (N <= 0 || (local_rank0_ && rank_ != 0)) return;
         double t0 = now_s();
-        const int h_loc = H / world_size_;
+        const int h_loc = H / draft_ws_;
         const int kv_dim = 2 * hk_loc_ * D;
         int done = 0;
         while (done < N) {
@@ -498,16 +562,16 @@ public:
             bool use_nax = (B >= 16);
             bool use_small = (B >= 7 && B < 16);
 
-            // 1. fc_shard: [B, 40960] -> [B, 4096] BF16
-            uint64_t fc_dst_gpu = (world_size_ > 1 && (size_t)B * (size_t)h_loc * 2 <= rdma_slot_bytes(rdma_))
+            // 1. fc_shard: [B, 40960] -> [B, H/draft_ws_] BF16
+            uint64_t fc_dst_gpu = (draft_ws_ > 1 && (size_t)B * (size_t)h_loc * 2 <= rdma_slot_bytes(rdma_))
                                       ? mm_buf_gpu_addr(target_->buf_rdma_send())
                                       : s_ctx_fc_loc_.gpu_addr;
-            mm_cmd_set_bank(ctx_, 2);
+            mm_cmd_set_bank(ctx_, target_->split_banks() ? 2 : 0);
             mm_cmd_begin(ctx_);
             mm_enc_begin(ctx_);
             target_->encode_bf16_matmul_pub(src_gpu, w_fc_.gpu_addr, fc_dst_gpu,
                                             B, h_loc, 5 * H, false, use_nax, use_small);
-            if (world_size_ > 1) {
+            if (draft_ws_ > 1) {
                 mm_enc_end(ctx_);
                 mm_cmd_submit_and_wait(ctx_, nullptr);
                 const uint16_t* fc_in = (fc_dst_gpu == s_ctx_fc_loc_.gpu_addr)
@@ -524,7 +588,7 @@ public:
                 mm_enc_barrier(ctx_);
             }
 
-            uint64_t fc_full_gpu = (world_size_ > 1) ? s_ctx_hidden_.gpu_addr : fc_dst_gpu;
+            uint64_t fc_full_gpu = (draft_ws_ > 1) ? s_ctx_hidden_.gpu_addr : fc_dst_gpu;
 
             // 2. hidden_norm: [B, 8192] -> [B, 8192] BF16 in-place into s_ctx_hidden_
             {
@@ -579,12 +643,37 @@ public:
             return {tok};
         }
 
-        // --- 1. DRAFT K TOKENS WITH ERGO-DSPARK ---
+        // --- 1. DRAFT K TOKENS (Move 37A Local-Rank0 + Rank-1 GPU Keepalive + Move 37B 6-Gram PLD!) ---
         double td0 = now_s();
         std::vector<uint32_t> draft_toks;
         std::vector<std::unordered_map<uint32_t, double>> draft_probs; // populated only when T > 0
-        draft_block(anchor_tok, cached_ctx_len_, K, sp, draft_toks, draft_probs);
-        int K_eff = (int)draft_toks.size();
+        int K_eff = 0;
+
+        if (local_rank0_ && world_size_ > 1) {
+            prepare_anchor_and_warm(anchor_tok);
+            struct { uint32_t k_eff; uint32_t toks[16]; } dmsg{};
+            if (rank_ == 0) {
+                if (sp.temperature <= 0.0f && pld_enabled_ && try_prompt_lookup(anchor_tok, K, draft_toks)) {
+                    // 0.00 ms zero-cost 6-gram prompt lookup hit!
+                } else {
+                    draft_block(anchor_tok, cached_ctx_len_, K, sp, draft_toks, draft_probs);
+                }
+                dmsg.k_eff = (uint32_t)draft_toks.size();
+                for (uint32_t i = 0; i < dmsg.k_eff && i < 16u; ++i) dmsg.toks[i] = draft_toks[i];
+            }
+            rdma_broadcast(rdma_, &dmsg, sizeof(dmsg), 0);
+            K_eff = (int)dmsg.k_eff;
+            if (rank_ != 0) {
+                draft_toks.assign(dmsg.toks, dmsg.toks + K_eff);
+            }
+        } else {
+            if (sp.temperature <= 0.0f && pld_enabled_ && try_prompt_lookup(anchor_tok, K, draft_toks)) {
+                K_eff = (int)draft_toks.size();
+            } else {
+                draft_block(anchor_tok, cached_ctx_len_, K, sp, draft_toks, draft_probs);
+                K_eff = (int)draft_toks.size();
+            }
+        }
         stats_.draft_ms += (now_s() - td0) * 1000.0;
 
         // --- 2. VERIFY [anchor, d_0, ..., d_{K_eff-1}] IN ONE TARGET FORWARD (B = 1 + K_eff) ---
@@ -594,7 +683,7 @@ public:
         ver_ids[0] = anchor_tok;
         for (int i = 0; i < K_eff; ++i) ver_ids[i + 1] = draft_toks[i];
 
-        target_->forward_tokens(ver_ids.data(), B_ver, cached_ctx_len_, B_ver);
+        target_->forward_tokens(ver_ids.data(), B_ver, cached_ctx_len_, B_ver, nullptr, 0, nullptr, sp.temperature <= 0.0f);
 
         // Fetch target local top-64 outputs and merge across TP=2
         std::vector<LocalTopKOutput> loc(B_ver), peer(B_ver);
@@ -719,9 +808,6 @@ public:
 
         double td0 = now_s();
 
-        // 1. Run 5-layer draft backbone + lm_head ONCE for [anchor, MASK, ..., MASK] (B = K)
-        draft_backbone_and_lmhead(anchor_tok, cached_ctx_len_, K, nullptr);
-
         // Tree storage (topological order: node 0 = anchor, nodes 1..K_spine = main spine, K_spine+1.. = branches)
         uint32_t node_tok[16];
         int32_t node_parent[16];
@@ -733,213 +819,250 @@ public:
         node_tok[0] = anchor_tok;
         node_parent[0] = -1;
         node_depth[0] = 0;
-
-        // 2. Phase 1: Build main spine using VanillaMarkov + confidence_head early stopping
-        TopKEntry spine_top4[BLOCK_SIZE][4];
-        std::vector<std::unordered_map<uint32_t, double>> spine_q;
-        if (sp.temperature > 0.0f) spine_q.resize(BLOCK_SIZE);
-        float p_reach[BLOCK_SIZE];
         int K_spine = 0;
-        uint32_t prev_tok = anchor_tok;
-        float cum_conf = 1.0f;
+        bool is_linear_pld = false;
 
-        for (int step = 0; step < K && B_tree < B_max; ++step) {
-            p_reach[step] = cum_conf;
-            uint32_t picked = 0;
-            uint32_t stop_early = 0;
-            float step_c = 1.0f;
-
-            if (sp.temperature <= 0.0f) {
-                eval_markov_top4(step, prev_tok, spine_top4[step]);
-                picked = spine_top4[step][0].token_id;
-                if (has_conf_head_) {
-                    if (rank_ == 0) {
-                        step_c = eval_step_confidence(step, prev_tok);
-                        float next_cum = cum_conf * step_c;
-                        if (conf_thresh_ > 0.0f && step >= 1 && (step_c < conf_thresh_ || next_cum < conf_thresh_ * 0.4f)) {
-                            stop_early = 1u;
-                        }
-                    }
-                    if (world_size_ > 1) {
-                        struct { uint32_t stop; float c; } bc{stop_early, step_c};
-                        rdma_broadcast(rdma_, &bc, sizeof(bc), 0);
-                        stop_early = bc.stop;
-                        step_c = bc.c;
-                    }
-                    cum_conf *= step_c;
-                }
-            } else {
-                auto q_dist = eval_markov_full_dist(step, prev_tok, sp);
-                if (rank_ == 0) {
-                    picked = sample_from_map(q_dist);
-                    if (has_conf_head_) {
-                        step_c = eval_step_confidence(step, prev_tok);
-                        float next_cum = cum_conf * step_c;
-                        if (conf_thresh_ > 0.0f && step >= 1 && (step_c < conf_thresh_ || next_cum < conf_thresh_ * 0.4f)) {
-                            stop_early = 1u;
-                        }
-                    }
-                }
-                if (world_size_ > 1) {
-                    struct { uint32_t picked, stop; float c; } bc{picked, stop_early, step_c};
-                    rdma_broadcast(rdma_, &bc, sizeof(bc), 0);
-                    picked = bc.picked;
-                    stop_early = bc.stop;
-                    step_c = bc.c;
-                }
-                if (has_conf_head_) cum_conf *= step_c;
-                if (!stop_early && rank_ == 0) spine_q[step] = std::move(q_dist);
-            }
-
-            if (stop_early) break;
-
-            int nid = B_tree++;
-            node_tok[nid] = picked;
-            node_parent[nid] = step; // parent of spine step s is node s (0 for step 0, 1 for step 1, ...)
-            node_depth[nid] = (uint32_t)(step + 1);
-            if (sp.temperature > 0.0f && rank_ == 0) node_q[nid] = spine_q[step];
-            K_spine++;
-            prev_tok = picked;
+        if (local_rank0_ && world_size_ > 1) {
+            prepare_anchor_and_warm(anchor_tok);
         }
 
-        // 3. Phase 2: Attach Zero-Backbone-Cost VanillaMarkov side branches up to B_max!
-        if (sp.temperature <= 0.0f) {
-            struct BranchCand { float score; int step; int rank_idx; };
-            std::vector<BranchCand> cands;
-            cands.reserve((size_t)K_spine * 2);
-            for (int s = 0; s < K_spine; ++s) {
-                float l0 = spine_top4[s][0].logit;
-                float e0 = 1.0f;
-                float e1 = std::exp(std::max(-30.0f, spine_top4[s][1].logit - l0));
-                float e2 = std::exp(std::max(-30.0f, spine_top4[s][2].logit - l0));
-                float e3 = std::exp(std::max(-30.0f, spine_top4[s][3].logit - l0));
-                float inv = 1.0f / (e0 + e1 + e2 + e3);
-                float sc2 = p_reach[s] * (e1 * inv);
-                float sc3 = p_reach[s] * (e2 * inv);
-                if (sc2 >= tree_branch_thresh_ && spine_top4[s][1].token_id != spine_top4[s][0].token_id) {
-                    cands.push_back({sc2, s, 1});
+        if (!local_rank0_ || rank_ == 0) {
+            // Move 37B: Zero-Cost 6-Gram Prompt-Lookup Hybrid (greedy 100% lossless, 0.00 ms draft, 0 RDMA!)
+            std::vector<uint32_t> pld_toks;
+            if (sp.temperature <= 0.0f && pld_enabled_ && try_prompt_lookup(anchor_tok, K, pld_toks)) {
+                is_linear_pld = true;
+                for (size_t i = 0; i < pld_toks.size() && B_tree < B_max; ++i) {
+                    int nid = B_tree++;
+                    node_tok[nid] = pld_toks[i];
+                    node_parent[nid] = nid - 1;
+                    node_depth[nid] = (uint32_t)nid;
+                    K_spine++;
                 }
-                if (sc3 >= tree_branch_thresh_ * 1.25f &&
-                    spine_top4[s][2].token_id != spine_top4[s][0].token_id &&
-                    spine_top4[s][2].token_id != spine_top4[s][1].token_id) {
-                    cands.push_back({sc3, s, 2});
-                }
-            }
-            // Deterministic sort identical on both ranks!
-            std::sort(cands.begin(), cands.end(), [](const BranchCand& a, const BranchCand& b) {
-                if (std::fabs(a.score - b.score) > 1e-6f) return a.score > b.score;
-                if (a.step != b.step) return a.step < b.step;
-                return a.rank_idx < b.rank_idx;
-            });
-
-            for (const auto& bc : cands) {
-                if (B_tree >= B_max) break;
-                int s = bc.step;
-                uint32_t alt_tok = spine_top4[s][bc.rank_idx].token_id;
-                int u = B_tree++;
-                node_tok[u] = alt_tok;
-                node_parent[u] = s; // sibling of spine node (s+1), child of node s!
-                node_depth[u] = (uint32_t)(s + 1);
-
-                // Depth-2 Markov continuation on already-computed s_base_logits_[s+1] (~0.18 ms!)
-                if (bc.rank_idx == 1 && s + 1 < K && B_tree < B_max &&
-                    s + 1 < max_new_tokens - 1 && bc.score >= tree_branch_thresh_ * 1.05f) {
-                    TopKEntry c4[4];
-                    eval_markov_top4(s + 1, alt_tok, c4);
-                    int v = B_tree++;
-                    node_tok[v] = c4[0].token_id;
-                    node_parent[v] = u;
-                    node_depth[v] = (uint32_t)(s + 2);
-
-                    // Depth-3 continuation if depth-2 top-1 is confident and budget remains!
-                    float cl0 = c4[0].logit;
-                    float ce1 = std::exp(std::max(-30.0f, c4[1].logit - cl0));
-                    float ce2 = std::exp(std::max(-30.0f, c4[2].logit - cl0));
-                    float ce3 = std::exp(std::max(-30.0f, c4[3].logit - cl0));
-                    float p_c0 = 1.0f / (1.0f + ce1 + ce2 + ce3);
-                    if (bc.score * p_c0 >= tree_branch_thresh_ * 1.35f &&
-                        s + 2 < K && B_tree < B_max && s + 2 < max_new_tokens - 1) {
-                        TopKEntry c4_2[4];
-                        eval_markov_top4(s + 2, c4[0].token_id, c4_2);
-                        int w = B_tree++;
-                        node_tok[w] = c4_2[0].token_id;
-                        node_parent[w] = v;
-                        node_depth[w] = (uint32_t)(s + 3);
-                    }
-                }
-            }
-        } else {
-            // Stochastic (T > 0): Rank 0 selects high-value without-replacement siblings & broadcasts continuation jobs
-            struct StochCand { float score; int step; uint32_t alt_tok; std::unordered_map<uint32_t, double> q_rem; };
-            std::vector<StochCand> scands;
-            if (rank_ == 0) {
-                for (int s = 0; s < K_spine; ++s) {
-                    uint32_t d1 = node_tok[s + 1];
-                    const auto& qs = spine_q[s];
-                    double p1 = qs.count(d1) ? qs.at(d1) : 0.0;
-                    double rem = 1.0 - p1;
-                    float sc = p_reach[s] * (float)rem;
-                    if (rem >= 0.08 && sc >= tree_branch_thresh_) {
-                        std::unordered_map<uint32_t, double> q2;
-                        q2.reserve(qs.size() * 2);
-                        for (const auto& kv : qs) {
-                            if (kv.first != d1) q2[kv.first] = kv.second / rem;
-                        }
-                        if (!q2.empty()) {
-                            uint32_t d2 = sample_from_map(q2);
-                            scands.push_back({sc, s, d2, std::move(q2)});
-                        }
-                    }
-                }
-                std::sort(scands.begin(), scands.end(), [](const StochCand& a, const StochCand& b) {
-                    return a.score > b.score;
-                });
-            }
-
-            if (rank_ == 0) {
-                for (auto& sc : scands) {
-                    if (B_tree >= B_max) break;
-                    int u = B_tree++;
-                    node_tok[u] = sc.alt_tok;
-                    node_parent[u] = sc.step;
-                    node_depth[u] = (uint32_t)(sc.step + 1);
-                    node_q[u] = std::move(sc.q_rem);
-
-                    if (sc.step + 1 < K && B_tree < B_max && sc.step + 1 < max_new_tokens - 1 &&
-                        sc.score >= tree_branch_thresh_ * 1.2f) {
-                        uint32_t job[3] = {1u, (uint32_t)(sc.step + 1), sc.alt_tok};
-                        if (world_size_ > 1) rdma_broadcast(rdma_, job, sizeof(job), 0);
-                        auto q_cont = eval_markov_full_dist(sc.step + 1, sc.alt_tok, sp);
-                        uint32_t d_next = sample_from_map(q_cont);
-                        int v = B_tree++;
-                        node_tok[v] = d_next;
-                        node_parent[v] = u;
-                        node_depth[v] = (uint32_t)(sc.step + 2);
-                        node_q[v] = std::move(q_cont);
-                    }
-                }
-                uint32_t done_job[3] = {0u, 0u, 0u};
-                if (world_size_ > 1) rdma_broadcast(rdma_, done_job, sizeof(done_job), 0);
             } else {
-                while (true) {
-                    uint32_t job[3] = {0u, 0u, 0u};
-                    rdma_broadcast(rdma_, job, sizeof(job), 0);
-                    if (job[0] == 0u) break;
-                    (void)eval_markov_full_dist((int)job[1], job[2], sp);
+                // 1. Run 5-layer draft backbone + lm_head ONCE for [anchor, MASK, ..., MASK] (B = K)
+                draft_backbone_and_lmhead(anchor_tok, cached_ctx_len_, K, nullptr);
+
+                // 2. Phase 1: Build main spine using VanillaMarkov + confidence_head early stopping
+                TopKEntry spine_top4[BLOCK_SIZE][4];
+                std::vector<std::unordered_map<uint32_t, double>> spine_q;
+                if (sp.temperature > 0.0f) spine_q.resize(BLOCK_SIZE);
+                float p_reach[BLOCK_SIZE];
+                uint32_t prev_tok = anchor_tok;
+                float cum_conf = 1.0f;
+
+                for (int step = 0; step < K && B_tree < B_max; ++step) {
+                    p_reach[step] = cum_conf;
+                    uint32_t picked = 0;
+                    uint32_t stop_early = 0;
+                    float step_c = 1.0f;
+
+                    if (sp.temperature <= 0.0f) {
+                        eval_markov_top4(step, prev_tok, spine_top4[step]);
+                        picked = spine_top4[step][0].token_id;
+                        if (has_conf_head_) {
+                            if (draft_rank_ == 0) {
+                                step_c = eval_step_confidence(step, prev_tok);
+                                float next_cum = cum_conf * step_c;
+                                if (conf_thresh_ > 0.0f && step >= 1 && (step_c < conf_thresh_ || next_cum < conf_thresh_ * 0.4f)) {
+                                    stop_early = 1u;
+                                }
+                            }
+                            if (draft_ws_ > 1) {
+                                struct { uint32_t stop; float c; } bc{stop_early, step_c};
+                                rdma_broadcast(rdma_, &bc, sizeof(bc), 0);
+                                stop_early = bc.stop;
+                                step_c = bc.c;
+                            }
+                            cum_conf *= step_c;
+                        }
+                    } else {
+                        auto q_dist = eval_markov_full_dist(step, prev_tok, sp);
+                        if (draft_rank_ == 0) {
+                            picked = sample_from_map(q_dist);
+                            if (has_conf_head_) {
+                                step_c = eval_step_confidence(step, prev_tok);
+                                float next_cum = cum_conf * step_c;
+                                if (conf_thresh_ > 0.0f && step >= 1 && (step_c < conf_thresh_ || next_cum < conf_thresh_ * 0.4f)) {
+                                    stop_early = 1u;
+                                }
+                            }
+                        }
+                        if (draft_ws_ > 1) {
+                            struct { uint32_t picked, stop; float c; } bc{picked, stop_early, step_c};
+                            rdma_broadcast(rdma_, &bc, sizeof(bc), 0);
+                            picked = bc.picked;
+                            stop_early = bc.stop;
+                            step_c = bc.c;
+                        }
+                        if (has_conf_head_) cum_conf *= step_c;
+                        if (!stop_early && draft_rank_ == 0) spine_q[step] = std::move(q_dist);
+                    }
+
+                    if (stop_early) break;
+
+                    int nid = B_tree++;
+                    node_tok[nid] = picked;
+                    node_parent[nid] = step;
+                    node_depth[nid] = (uint32_t)(step + 1);
+                    if (sp.temperature > 0.0f && draft_rank_ == 0) node_q[nid] = spine_q[step];
+                    K_spine++;
+                    prev_tok = picked;
+                }
+
+                // 3. Phase 2: Attach Zero-Backbone-Cost VanillaMarkov side branches up to B_max!
+                if (sp.temperature <= 0.0f) {
+                    struct BranchCand { float score; int step; int rank_idx; };
+                    std::vector<BranchCand> cands;
+                    cands.reserve((size_t)K_spine * 2);
+                    for (int s = 0; s < K_spine; ++s) {
+                        float l0 = spine_top4[s][0].logit;
+                        float e0 = 1.0f;
+                        float e1 = std::exp(std::max(-30.0f, spine_top4[s][1].logit - l0));
+                        float e2 = std::exp(std::max(-30.0f, spine_top4[s][2].logit - l0));
+                        float e3 = std::exp(std::max(-30.0f, spine_top4[s][3].logit - l0));
+                        float inv = 1.0f / (e0 + e1 + e2 + e3);
+                        float sc2 = p_reach[s] * (e1 * inv);
+                        float sc3 = p_reach[s] * (e2 * inv);
+                        if (sc2 >= tree_branch_thresh_ && spine_top4[s][1].token_id != spine_top4[s][0].token_id) {
+                            cands.push_back({sc2, s, 1});
+                        }
+                        if (sc3 >= tree_branch_thresh_ * 1.25f &&
+                            spine_top4[s][2].token_id != spine_top4[s][0].token_id &&
+                            spine_top4[s][2].token_id != spine_top4[s][1].token_id) {
+                            cands.push_back({sc3, s, 2});
+                        }
+                    }
+                    std::sort(cands.begin(), cands.end(), [](const BranchCand& a, const BranchCand& b) {
+                        if (std::fabs(a.score - b.score) > 1e-6f) return a.score > b.score;
+                        if (a.step != b.step) return a.step < b.step;
+                        return a.rank_idx < b.rank_idx;
+                    });
+
+                    for (const auto& bc : cands) {
+                        if (B_tree >= B_max) break;
+                        int s = bc.step;
+                        uint32_t alt_tok = spine_top4[s][bc.rank_idx].token_id;
+                        int u = B_tree++;
+                        node_tok[u] = alt_tok;
+                        node_parent[u] = s;
+                        node_depth[u] = (uint32_t)(s + 1);
+
+                        if (bc.rank_idx == 1 && s + 1 < K && B_tree < B_max &&
+                            s + 1 < max_new_tokens - 1 && bc.score >= tree_branch_thresh_ * 1.05f) {
+                            TopKEntry c4[4];
+                            eval_markov_top4(s + 1, alt_tok, c4);
+                            int v = B_tree++;
+                            node_tok[v] = c4[0].token_id;
+                            node_parent[v] = u;
+                            node_depth[v] = (uint32_t)(s + 2);
+
+                            float cl0 = c4[0].logit;
+                            float ce1 = std::exp(std::max(-30.0f, c4[1].logit - cl0));
+                            float ce2 = std::exp(std::max(-30.0f, c4[2].logit - cl0));
+                            float ce3 = std::exp(std::max(-30.0f, c4[3].logit - cl0));
+                            float p_c0 = 1.0f / (1.0f + ce1 + ce2 + ce3);
+                            if (bc.score * p_c0 >= tree_branch_thresh_ * 1.35f &&
+                                s + 2 < K && B_tree < B_max && s + 2 < max_new_tokens - 1) {
+                                TopKEntry c4_2[4];
+                                eval_markov_top4(s + 2, c4[0].token_id, c4_2);
+                                int w = B_tree++;
+                                node_tok[w] = c4_2[0].token_id;
+                                node_parent[w] = v;
+                                node_depth[w] = (uint32_t)(s + 3);
+                            }
+                        }
+                    }
+                } else {
+                    struct StochCand { float score; int step; uint32_t alt_tok; std::unordered_map<uint32_t, double> q_rem; };
+                    std::vector<StochCand> scands;
+                    if (draft_rank_ == 0) {
+                        for (int s = 0; s < K_spine; ++s) {
+                            uint32_t d1 = node_tok[s + 1];
+                            const auto& qs = spine_q[s];
+                            double p1 = qs.count(d1) ? qs.at(d1) : 0.0;
+                            double rem = 1.0 - p1;
+                            float sc = p_reach[s] * (float)rem;
+                            if (rem >= 0.08 && sc >= tree_branch_thresh_) {
+                                std::unordered_map<uint32_t, double> q2;
+                                q2.reserve(qs.size() * 2);
+                                for (const auto& kv : qs) {
+                                    if (kv.first != d1) q2[kv.first] = kv.second / rem;
+                                }
+                                if (!q2.empty()) {
+                                    uint32_t d2 = sample_from_map(q2);
+                                    scands.push_back({sc, s, d2, std::move(q2)});
+                                }
+                            }
+                        }
+                        std::sort(scands.begin(), scands.end(), [](const StochCand& a, const StochCand& b) {
+                            return a.score > b.score;
+                        });
+                    }
+
+                    if (draft_rank_ == 0) {
+                        for (auto& sc : scands) {
+                            if (B_tree >= B_max) break;
+                            int u = B_tree++;
+                            node_tok[u] = sc.alt_tok;
+                            node_parent[u] = sc.step;
+                            node_depth[u] = (uint32_t)(sc.step + 1);
+                            node_q[u] = std::move(sc.q_rem);
+
+                            if (sc.step + 1 < K && B_tree < B_max && sc.step + 1 < max_new_tokens - 1 &&
+                                sc.score >= tree_branch_thresh_ * 1.2f) {
+                                uint32_t job[3] = {1u, (uint32_t)(sc.step + 1), sc.alt_tok};
+                                if (draft_ws_ > 1) rdma_broadcast(rdma_, job, sizeof(job), 0);
+                                auto q_cont = eval_markov_full_dist(sc.step + 1, sc.alt_tok, sp);
+                                uint32_t d_next = sample_from_map(q_cont);
+                                int v = B_tree++;
+                                node_tok[v] = d_next;
+                                node_parent[v] = u;
+                                node_depth[v] = (uint32_t)(sc.step + 2);
+                                node_q[v] = std::move(q_cont);
+                            }
+                        }
+                        uint32_t done_job[3] = {0u, 0u, 0u};
+                        if (draft_ws_ > 1) rdma_broadcast(rdma_, done_job, sizeof(done_job), 0);
+                    } else {
+                        while (true) {
+                            uint32_t job[3] = {0u, 0u, 0u};
+                            rdma_broadcast(rdma_, job, sizeof(job), 0);
+                            if (job[0] == 0u) break;
+                            (void)eval_markov_full_dist((int)job[1], job[2], sp);
+                        }
+                    }
+
+                    if (draft_ws_ > 1) {
+                        struct { int32_t B_tree; uint32_t tok[16]; int32_t par[16]; } tmsg{};
+                        tmsg.B_tree = B_tree;
+                        for (int i = 0; i < B_tree; ++i) { tmsg.tok[i] = node_tok[i]; tmsg.par[i] = node_parent[i]; }
+                        rdma_broadcast(rdma_, &tmsg, sizeof(tmsg), 0);
+                        B_tree = tmsg.B_tree;
+                        for (int i = 0; i < B_tree; ++i) {
+                            node_tok[i] = tmsg.tok[i];
+                            node_parent[i] = tmsg.par[i];
+                            node_depth[i] = (node_parent[i] < 0) ? 0u : (node_depth[node_parent[i]] + 1u);
+                        }
+                    }
                 }
             }
+        }
 
-            if (world_size_ > 1) {
-                struct { int32_t B_tree; uint32_t tok[16]; int32_t par[16]; } tmsg{};
+        // Move 37A: ONE single 136-byte broadcast syncs Rank 0's local tree/PLD draft to Rank 1!
+        if (local_rank0_ && world_size_ > 1) {
+            struct { int32_t B_tree; uint32_t is_lin; uint32_t tok[16]; int32_t par[16]; } tmsg{};
+            if (rank_ == 0) {
                 tmsg.B_tree = B_tree;
+                tmsg.is_lin = is_linear_pld ? 1u : 0u;
                 for (int i = 0; i < B_tree; ++i) { tmsg.tok[i] = node_tok[i]; tmsg.par[i] = node_parent[i]; }
-                rdma_broadcast(rdma_, &tmsg, sizeof(tmsg), 0);
-                B_tree = tmsg.B_tree;
-                for (int i = 0; i < B_tree; ++i) {
-                    node_tok[i] = tmsg.tok[i];
-                    node_parent[i] = tmsg.par[i];
-                    node_depth[i] = (node_parent[i] < 0) ? 0u : (node_depth[node_parent[i]] + 1u);
-                }
+            }
+            rdma_broadcast(rdma_, &tmsg, sizeof(tmsg), 0);
+            B_tree = tmsg.B_tree;
+            is_linear_pld = (tmsg.is_lin != 0u);
+            for (int i = 0; i < B_tree; ++i) {
+                node_tok[i] = tmsg.tok[i];
+                node_parent[i] = tmsg.par[i];
+                node_depth[i] = (node_parent[i] < 0) ? 0u : (node_depth[node_parent[i]] + 1u);
             }
         }
         stats_.draft_ms += (now_s() - td0) * 1000.0;
@@ -952,7 +1075,7 @@ public:
         }
 
         double tv0 = now_s();
-        target_->forward_tokens(node_tok, B_tree, cached_ctx_len_, B_tree, &tm);
+        target_->forward_tokens(node_tok, B_tree, cached_ctx_len_, B_tree, is_linear_pld ? nullptr : &tm, 0, nullptr, sp.temperature <= 0.0f);
         std::vector<LocalTopKOutput> loc(B_tree), peer(B_tree);
         std::memcpy(loc.data(), target_->topk_local_ptr(), (size_t)B_tree * sizeof(LocalTopKOutput));
         if (world_size_ > 1) {
@@ -1086,15 +1209,15 @@ public:
         float conf;
     };
 
-    // Fused Markov + Top-4 evaluation on already-computed s_base_logits_[step] (32-byte RDMA exchange!)
+    // Fused Markov + Top-4 evaluation on already-computed s_base_logits_[step] (0 RDMA in local-rank0 mode!)
     void eval_markov_top4(int step, uint32_t prev_tok, TopKEntry out_top4[4]) {
         uint64_t base_row_gpu = s_base_logits_.gpu_addr + (uint64_t)step * (uint64_t)v_loc_ * 4ull;
-        mm_cmd_set_bank(ctx_, 2);
+        mm_cmd_set_bank(ctx_, target_->split_banks() ? 2 : 0);
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
         {
             struct { uint32_t V_loc, rank, prev_tok, vocab_off; } pm{
-                (uint32_t)v_loc_, (uint32_t)MARKOV_RANK, prev_tok, (uint32_t)(rank_ * v_loc_)};
+                (uint32_t)v_loc_, (uint32_t)MARKOV_RANK, prev_tok, (uint32_t)(draft_rank_ * v_loc_)};
             if (draft_markov_q8_ && w_markov_w2_q8_.gpu_addr) {
                 target_->dispatch_1d_pub(pso_markov_t4p1_q8_,
                                          {base_row_gpu, w_markov_w1_.gpu_addr, w_markov_w2_q8_.gpu_addr,
@@ -1117,7 +1240,7 @@ public:
 
         TopKEntry loc4[4], peer4[4];
         std::memcpy(loc4, s_top4_out_.cpu_ptr, 4 * sizeof(TopKEntry));
-        if (world_size_ > 1) {
+        if (draft_ws_ > 1) {
             rdma_exchange(rdma_, loc4, peer4, 4 * sizeof(TopKEntry));
             TopKEntry merged[8];
             for (int i = 0; i < 4; ++i) { merged[i] = loc4[i]; merged[4 + i] = peer4[i]; }
@@ -1178,7 +1301,7 @@ public:
         std::vector<uint32_t> ver_ids(B_ver);
         ver_ids[0] = anchor_tok;
         for (int i = 0; i < K_eff; ++i) ver_ids[i + 1] = draft_toks[i];
-        target_->forward_tokens(ver_ids.data(), B_ver, cached_ctx_len_, B_ver);
+        target_->forward_tokens(ver_ids.data(), B_ver, cached_ctx_len_, B_ver, nullptr, 0, nullptr, sp.temperature <= 0.0f);
 
         std::vector<LocalTopKOutput> loc(B_ver), peer(B_ver);
         std::memcpy(loc.data(), target_->topk_local_ptr(), (size_t)B_ver * sizeof(LocalTopKOutput));
@@ -1270,13 +1393,70 @@ private:
         return best.token_id;
     }
 
+    static inline void f32_to_bf16_rne(const float* src, uint16_t* dst, size_t n) {
+        for (size_t i = 0; i < n; ++i) {
+            uint32_t u;
+            std::memcpy(&u, &src[i], 4);
+            uint32_t lsb = (u >> 16) & 1u;
+            dst[i] = (uint16_t)((u + 0x7FFFu + lsb) >> 16);
+        }
+    }
+
+    // Move 37A: Sync single anchor embedding (only if anchor >= v_local) & launch non-blocking Rank-1 GPU keepalive!
+    void prepare_anchor_and_warm(uint32_t anchor_tok) {
+        const uint32_t vl = (uint32_t)target_->weights().v_local;
+        if (anchor_tok < vl) {
+            if (rank_ == 0) {
+                const float* emb = (const float*)target_->weights().tok_embeddings.cpu_ptr + (size_t)anchor_tok * (size_t)H;
+                f32_to_bf16_rne(emb, anchor_emb_bf16_.data(), (size_t)H);
+            }
+        } else {
+            if (rank_ == 1) {
+                const float* emb = (const float*)target_->weights().tok_embeddings.cpu_ptr + (size_t)(anchor_tok - vl) * (size_t)H;
+                f32_to_bf16_rne(emb, anchor_emb_bf16_.data(), (size_t)H);
+            }
+            rdma_broadcast(rdma_, anchor_emb_bf16_.data(), (size_t)H * 2u, 1);
+        }
+        if (rank_ == 1) {
+            target_->warm_gpu_async(warm_layers_);
+        }
+    }
+
+    // Move 37B: Zero-Cost 6-Gram Prompt-Lookup Hybrid (<5 us CPU scan, 0.00 ms draft on match!)
+    bool try_prompt_lookup(uint32_t anchor_tok, int K, std::vector<uint32_t>& out) const {
+        constexpr size_t NG = 6u;
+        const size_t n = cached_tokens_.size();
+        if (n < NG + 2u || K < 2) return false;
+        const size_t min_i = (n > 32768u) ? (n - 32768u) : (NG - 1u);
+        const size_t start_i = (n >= 2u) ? (n - 2u) : 0u;
+        for (size_t i = start_i; i >= min_i; --i) {
+            if (cached_tokens_[i] == anchor_tok) {
+                bool ok = true;
+                for (size_t g = 1u; g < NG; ++g) {
+                    if (cached_tokens_[i - g] != cached_tokens_[n - g]) { ok = false; break; }
+                }
+                if (ok) {
+                    size_t avail = std::min((size_t)K, n - (i + 1u));
+                    if (avail >= 2u) {
+                        out.resize(avail);
+                        for (size_t k = 0; k < avail; ++k) out[k] = cached_tokens_[i + 1u + k];
+                        return true;
+                    }
+                }
+            }
+            if (i == min_i) break;
+        }
+        return false;
+    }
+
     std::unordered_map<uint32_t, double> merged_prob_dist(const LocalTopKOutput& loc,
                                                           const LocalTopKOutput& peer,
-                                                          const SampleParams& sp) const {
+                                                          const SampleParams& sp,
+                                                          bool merge_peer = true) const {
         std::vector<TopKEntry> cands;
         cands.reserve(128);
         for (uint32_t i = 0; i < loc.count; ++i) cands.push_back(loc.entries[i]);
-        if (world_size_ > 1) {
+        if (merge_peer && world_size_ > 1) {
             for (uint32_t i = 0; i < peer.count; ++i) cands.push_back(peer.entries[i]);
         }
         std::sort(cands.begin(), cands.end(), [](const TopKEntry& a, const TopKEntry& b) {
@@ -1333,36 +1513,50 @@ private:
 
     std::unordered_map<uint32_t, double> eval_markov_full_dist(int step, uint32_t prev_tok, const SampleParams& sp) {
         uint64_t base_row_gpu = s_base_logits_.gpu_addr + (uint64_t)step * (uint64_t)v_loc_ * 4ull;
-        mm_cmd_set_bank(ctx_, 2);
+        mm_cmd_set_bank(ctx_, target_->split_banks() ? 2 : 0);
         mm_cmd_begin(ctx_);
         mm_enc_begin(ctx_);
-        {
-            struct { uint32_t V_loc, rank, prev_tok, pad; } pm{
-                (uint32_t)v_loc_, (uint32_t)MARKOV_RANK, prev_tok, 0u};
-            target_->dispatch_1d_pub(pso_markov_add_,
-                                     {base_row_gpu, w_markov_w1_.gpu_addr, w_markov_w2_.gpu_addr, s_step_logits_.gpu_addr},
-                                     &pm, sizeof(pm), ((uint32_t)v_loc_ + 7u) / 8u, 1, 1, 64, 1, 1);
+        if (draft_markov_q8_ && w_markov_w2_q8_.gpu_addr && pso_markov_t64p2_) {
+            struct { uint32_t V_loc, rank, prev_tok, vocab_off; } pm{
+                (uint32_t)v_loc_, (uint32_t)MARKOV_RANK, prev_tok, (uint32_t)(draft_rank_ * v_loc_)};
+            target_->dispatch_1d_pub(pso_markov_t4p1_q8_,
+                                     {base_row_gpu, w_markov_w1_.gpu_addr, w_markov_w2_q8_.gpu_addr,
+                                      w_markov_w2_sc_.gpu_addr, s_top4_part_.gpu_addr},
+                                     &pm, sizeof(pm), 256, 1, 1, 128, 1, 1);
             mm_enc_barrier(ctx_);
-        }
-        {
-            struct { uint32_t M, V_local, vocab_offset, k_out; } pt{
-                1u, (uint32_t)v_loc_, (uint32_t)(rank_ * v_loc_), 64u};
-            target_->dispatch_1d_pub(target_->pso_topk_local(),
-                                     {s_step_logits_.gpu_addr, target_->s_topk_local_gpu()},
-                                     &pt, sizeof(pt), 1, 1, 1, 1024, 1, 1);
+            target_->dispatch_1d_pub(pso_markov_t64p2_,
+                                     {s_top4_part_.gpu_addr, target_->s_topk_local_gpu()},
+                                     nullptr, 0, 1, 1, 1, 1024, 1, 1);
+        } else {
+            {
+                struct { uint32_t V_loc, rank, prev_tok, pad; } pm{
+                    (uint32_t)v_loc_, (uint32_t)MARKOV_RANK, prev_tok, 0u};
+                target_->dispatch_1d_pub(pso_markov_add_,
+                                         {base_row_gpu, w_markov_w1_.gpu_addr, w_markov_w2_.gpu_addr, s_step_logits_.gpu_addr},
+                                         &pm, sizeof(pm), ((uint32_t)v_loc_ + 7u) / 8u, 1, 1, 64, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+            {
+                struct { uint32_t M, V_local, vocab_offset, k_out; } pt{
+                    1u, (uint32_t)v_loc_, (uint32_t)(draft_rank_ * v_loc_), 64u};
+                target_->dispatch_1d_pub(target_->pso_topk_local(),
+                                         {s_step_logits_.gpu_addr, target_->s_topk_local_gpu()},
+                                         &pt, sizeof(pt), 1, 1, 1, 1024, 1, 1);
+            }
         }
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
 
-        LocalTopKOutput loc, peer;
+        LocalTopKOutput loc{}, peer{};
         std::memcpy(&loc, target_->topk_local_ptr(), sizeof(LocalTopKOutput));
-        if (world_size_ > 1) {
+        if (draft_ws_ > 1) {
             rdma_exchange(rdma_, &loc, &peer, sizeof(LocalTopKOutput));
         }
-        return merged_prob_dist(loc, peer, sp);
+        return merged_prob_dist(loc, peer, sp, /*merge_peer=*/(draft_ws_ > 1));
     }
 
     void draft_backbone_and_lmhead(uint32_t anchor_tok, int ctx_len, int K, DraftStageProfile* dprof) {
+        if (local_rank0_ && rank_ != 0) return;
         double t_stage = dprof ? now_s() : 0.0;
         // 1. Build draft block input IDs [anchor_tok, MASK, ..., MASK] (B = K <= 8; causal so prefix of 8 is identical!)
         const int B = K;
@@ -1372,36 +1566,20 @@ private:
 
         const bool use_small = (B >= 7 && B < 16);
         const int qkv_dim = (hq_loc_ + 2 * hk_loc_) * D;
-        const uint64_t rdma_send_gpu = (world_size_ > 1) ? mm_buf_gpu_addr(target_->buf_rdma_send()) : s_blk_delta_.gpu_addr;
-        const uint64_t rdma_recv_gpu = (world_size_ > 1) ? mm_buf_gpu_addr(target_->buf_rdma_recv()) : s_blk_delta_.gpu_addr;
+        const uint64_t rdma_send_gpu = (draft_ws_ > 1) ? mm_buf_gpu_addr(target_->buf_rdma_send()) : s_blk_delta_.gpu_addr;
+        const uint64_t rdma_recv_gpu = (draft_ws_ > 1) ? mm_buf_gpu_addr(target_->buf_rdma_recv()) : s_blk_delta_.gpu_addr;
 
-        // Embed [B] via TP=2 vocab-sharded FP32 gather -> s_blk_h_ [B, H] BF16 (0.02ms, -4.0 GiB/Mac!)
-        {
+        // Embed [B] -> s_blk_h_ [B, H] BF16 (ZERO RDMA in local-rank0 mode!)
+        if (local_rank0_) {
+            uint16_t* dst = (uint16_t*)s_blk_h_.cpu_ptr;
+            std::memcpy(dst, anchor_emb_bf16_.data(), (size_t)H * 2u);
+            for (int b = 1; b < B; ++b) {
+                std::memcpy(dst + (size_t)b * (size_t)H, mask_emb_bf16_.data(), (size_t)H * 2u);
+            }
+        } else {
             std::vector<float> emb_f32((size_t)B * (size_t)H);
             target_->gather_embeddings_f32(tids, B, emb_f32.data());
-            uint16_t* dst = (uint16_t*)s_blk_h_.cpu_ptr;
-            const size_t total = (size_t)B * (size_t)H;
-            for (size_t i = 0; i < total; ++i) {
-                uint32_t u;
-                std::memcpy(&u, &emb_f32[i], 4);
-                // IEEE RNE float32 -> bfloat16 (matches Metal (bfloat) cast!)
-                uint32_t lsb = (u >> 16) & 1u;
-                uint32_t rounded = u + 0x7FFFu + lsb;
-                dst[i] = (uint16_t)(rounded >> 16);
-            }
-        }
-
-        // Layer 0 input_layernorm -> s_blk_x_
-        mm_cmd_set_bank(ctx_, 2);
-        mm_cmd_begin(ctx_);
-        if (!draft_lm_q4_) mm_cmd_use_buf(ctx_, target_->weights().lm_head.buf);
-        mm_enc_begin(ctx_);
-        {
-            struct { uint32_t B, H, do_add; float eps; } pr{(uint32_t)B, (uint32_t)H, 0u, RMS_EPS};
-            target_->dispatch_1d_pub(pso_rms_,
-                                     {s_blk_h_.gpu_addr, s_blk_h_.gpu_addr, layers_[0].input_norm.gpu_addr, s_blk_x_.gpu_addr},
-                                     &pr, sizeof(pr), (uint32_t)B, 1, 1, 256, 1, 1);
-            mm_enc_barrier(ctx_);
+            f32_to_bf16_rne(emb_f32.data(), (uint16_t*)s_blk_h_.cpu_ptr, (size_t)B * (size_t)H);
         }
 
         auto encode_q4_bf16 = [&](uint64_t A, const Slice& wq, const Slice& ws, uint64_t C, int M, int N, int K_in) {
@@ -1412,11 +1590,8 @@ private:
                                      ((uint32_t)N + 3u) / 4u, 1, 1, tg, 1, 1);
         };
 
-        // 2. Run 5 Qwen3 causal sliding-window layers (TP=2)
-        for (int l = 0; l < NUM_LAYERS; ++l) {
+        auto encode_draft_attn = [&](int l, uint64_t o_dst_gpu) {
             const auto& lw = layers_[l];
-
-            // QKV projection -> QK-norm + NeoX RoPE
             if (draft_q4_) {
                 encode_q4_bf16(s_blk_x_.gpu_addr, lw.wqkv_q, lw.wqkv_s, s_blk_qkv_.gpu_addr, B, qkv_dim, H);
             } else {
@@ -1434,8 +1609,6 @@ private:
                                          &pq, sizeof(pq), (uint32_t)(hq_loc_ + hk_loc_), (uint32_t)B, 1, 32, 1, 1);
                 mm_enc_barrier(ctx_);
             }
-
-            // Split-K causal sliding-window attention over draft_k_cache + block K/V (GQA-8 shared KV!)
             {
                 uint32_t eff_kv = std::min((uint32_t)(ctx_len + B), (uint32_t)WINDOW_SIZE);
                 uint32_t max_sp = (eff_kv > 4096u) ? 64u : 32u;
@@ -1463,48 +1636,23 @@ private:
                                          &pa, sizeof(pa), (uint32_t)hq_loc_, (uint32_t)B, 1, 32, 1, 1);
                 mm_enc_barrier(ctx_);
             }
-
-            // o_proj -> RDMA AllReduce BF16 (<= 128 KiB!)
             if (draft_q4_) {
-                encode_q4_bf16(s_blk_attn_.gpu_addr, lw.wo_q, lw.wo_s, rdma_send_gpu, B, H, hq_loc_ * D);
+                encode_q4_bf16(s_blk_attn_.gpu_addr, lw.wo_q, lw.wo_s, o_dst_gpu, B, H, hq_loc_ * D);
             } else {
-                target_->encode_bf16_matmul_pub(s_blk_attn_.gpu_addr, lw.wo.gpu_addr, rdma_send_gpu,
+                target_->encode_bf16_matmul_pub(s_blk_attn_.gpu_addr, lw.wo.gpu_addr, o_dst_gpu,
                                                 B, H, hq_loc_ * D, false, false, use_small);
             }
-            uint64_t o_red_gpu = rdma_send_gpu;
-            if (world_size_ > 1) {
-                mm_enc_end(ctx_);
-                mm_cmd_submit_and_wait(ctx_, nullptr);
-                if (rdma_allreduce_sum_bf16(rdma_, (const uint16_t*)rdma_send_buf(rdma_),
-                                            (uint16_t*)rdma_recv_buf(rdma_), (size_t)B * H) != 0) {
-                    fprintf(stderr, "[dspark] FATAL: attn RDMA failed at layer %d\n", l);
-                    std::abort();
-                }
-                o_red_gpu = rdma_recv_gpu;
-                mm_cmd_begin(ctx_);
-                if (l + 1 == NUM_LAYERS && !draft_lm_q4_) mm_cmd_use_buf(ctx_, target_->weights().lm_head.buf);
-                mm_enc_begin(ctx_);
-            } else {
-                mm_enc_barrier(ctx_);
-            }
+        };
 
-            // Fused residual add (h += o) + post_attention_layernorm -> s_blk_x_
-            {
-                struct { uint32_t B, H, do_add; float eps; } pr{(uint32_t)B, (uint32_t)H, 1u, RMS_EPS};
-                target_->dispatch_1d_pub(pso_rms_,
-                                         {s_blk_h_.gpu_addr, o_red_gpu, lw.post_norm.gpu_addr, s_blk_x_.gpu_addr},
-                                         &pr, sizeof(pr), (uint32_t)B, 1, 1, 256, 1, 1);
-                mm_enc_barrier(ctx_);
-            }
-
-            // MLP SwiGLU: gate & up -> silu(gate)*up -> down -> RDMA AllReduce
+        auto encode_draft_mlp = [&](int l, uint64_t d_dst_gpu) {
+            const auto& lw = layers_[l];
             if (draft_q4_) {
                 encode_q4_bf16(s_blk_x_.gpu_addr, lw.w_gate_q, lw.w_gate_s, s_blk_gate_.gpu_addr, B, i_loc_, H);
                 encode_q4_bf16(s_blk_x_.gpu_addr, lw.w_up_q, lw.w_up_s, s_blk_up_.gpu_addr, B, i_loc_, H);
             } else {
                 target_->encode_bf16_matmul_pub(s_blk_x_.gpu_addr, lw.w_gate.gpu_addr, s_blk_gate_.gpu_addr,
                                                 B, i_loc_, H, false, false, use_small);
-                if (use_small && B != 8) mm_enc_barrier(ctx_); // protect shared s_sk4_part_ when SK4 fires
+                if (use_small && B != 8) mm_enc_barrier(ctx_);
                 target_->encode_bf16_matmul_pub(s_blk_x_.gpu_addr, lw.w_up.gpu_addr, s_blk_up_.gpu_addr,
                                                 B, i_loc_, H, false, false, use_small);
             }
@@ -1518,13 +1666,182 @@ private:
                 mm_enc_barrier(ctx_);
             }
             if (draft_q4_) {
-                encode_q4_bf16(s_blk_mid_.gpu_addr, lw.w_down_q, lw.w_down_s, rdma_send_gpu, B, H, i_loc_);
+                encode_q4_bf16(s_blk_mid_.gpu_addr, lw.w_down_q, lw.w_down_s, d_dst_gpu, B, H, i_loc_);
             } else {
-                target_->encode_bf16_matmul_pub(s_blk_mid_.gpu_addr, lw.w_down.gpu_addr, rdma_send_gpu,
+                target_->encode_bf16_matmul_pub(s_blk_mid_.gpu_addr, lw.w_down.gpu_addr, d_dst_gpu,
                                                 B, H, i_loc_, false, false, use_small);
             }
+        };
+
+        auto encode_draft_lmhead = [&]() {
+            if (draft_lm_q4_ && w_lm_q_.gpu_addr) {
+                struct { uint32_t M, N, K, flags; } pl{(uint32_t)B, (uint32_t)v_loc_, (uint32_t)H, 0u};
+                MMPipeline* pso = (B == 8) ? pso_q4_f32_m8_2r_ : pso_q4_f32_mb_;
+                uint32_t tg = (B == 8) ? 128u : 64u;
+                target_->dispatch_1d_pub(pso, {s_blk_x_.gpu_addr, w_lm_q_.gpu_addr, w_lm_s_.gpu_addr, s_base_logits_.gpu_addr},
+                                         &pl, sizeof(pl), ((uint32_t)v_loc_ + 3u) / 4u, 1, 1, tg, 1, 1);
+            } else {
+                target_->encode_bf16_to_f32_matmul_pub(s_blk_x_.gpu_addr, target_->weights().lm_head.gpu_addr,
+                                                       s_base_logits_.gpu_addr, B, v_loc_, H, false, (B >= 9 && B < 16));
+            }
+        };
+
+        // Move 37D Fast Path: TP=2 Dual-Slot Zero-Barrier Ping-Pong Streamed + 1-Ahead Pipelined DSpark!
+        // Collapses 10 RDMA barriers -> 1 barrier, eliminates 10 CPU NEON adds & 10 Metal commit stalls,
+        // while keeping full 1,638 GB/s dual-Mac memory bandwidth across all 5 layers + Q4 lm_head!
+        const size_t step_bytes = (size_t)B * (size_t)H * 2u;
+        if (draft_ws_ > 1 && draft_stream_enabled_ && !target_->split_banks() && !dprof &&
+            step_bytes <= rdma_stream_max_bytes(rdma_)) {
+            const uint64_t send0 = mm_buf_gpu_addr(target_->buf_rdma_send());
+            const uint64_t recv0 = mm_buf_gpu_addr(target_->buf_rdma_recv());
+            const uint64_t send1 = mm_buf_gpu_addr(target_->buf_rdma_send1());
+            const uint64_t recv1 = mm_buf_gpu_addr(target_->buf_rdma_recv1());
+
+            if (rdma_stream_begin_dual(rdma_, step_bytes, step_bytes) != 0) {
+                fprintf(stderr, "[dspark] FATAL: rdma_stream_begin_dual failed\n");
+                std::abort();
+            }
+
+            mm_cmd_set_bank(ctx_, 0);
+            // Submit L0 Attn immediately, then pre-encode L0 MLP 1-ahead!
+            uint64_t g_attn = mm_alloc_gpu_ticket(ctx_);
+            target_->begin_cmd_pub();
+            mm_enc_begin(ctx_);
+            {
+                struct { uint32_t B, H, do_add; float eps; } pr{(uint32_t)B, (uint32_t)H, 0u, RMS_EPS};
+                target_->dispatch_1d_pub(pso_rms_,
+                                         {s_blk_h_.gpu_addr, s_blk_h_.gpu_addr, layers_[0].input_norm.gpu_addr, s_blk_x_.gpu_addr},
+                                         &pr, sizeof(pr), (uint32_t)B, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+            encode_draft_attn(0, send0);
+            mm_enc_end(ctx_);
+            mm_cmd_submit_pipelined(ctx_, 0, g_attn);
+
+            uint64_t c_attn = mm_alloc_cpu_ticket(ctx_);
+            uint64_t g_mlp  = mm_alloc_gpu_ticket(ctx_);
+            target_->begin_cmd_pub();
+            mm_enc_begin(ctx_);
+            {
+                struct { uint32_t B, H, pad; float eps; } pr{(uint32_t)B, (uint32_t)H, 0u, RMS_EPS};
+                target_->dispatch_1d_pub(pso_rms_zc_,
+                                         {s_blk_h_.gpu_addr, send0, recv0, layers_[0].post_norm.gpu_addr, s_blk_x_.gpu_addr},
+                                         &pr, sizeof(pr), (uint32_t)B, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+            encode_draft_mlp(0, send1);
+            mm_enc_end(ctx_);
+            mm_cmd_submit_pipelined(ctx_, c_attn, g_mlp);
+
+            for (int l = 0; l < NUM_LAYERS; ++l) {
+                if (mm_wait_gpu_event(ctx_, g_attn) != 0) std::abort();
+                if (rdma_stream_exchange_only(rdma_, 0) != 0) {
+                    fprintf(stderr, "[dspark] FATAL: stream attn RDMA failed at L%d\n", l);
+                    std::abort();
+                }
+                mm_signal_cpu_event(ctx_, c_attn);
+
+                uint64_t c_mlp  = mm_alloc_cpu_ticket(ctx_);
+                uint64_t g_next = mm_alloc_gpu_ticket(ctx_);
+                uint64_t next_nw = (l + 1 < NUM_LAYERS) ? layers_[l + 1].input_norm.gpu_addr : w_final_norm_.gpu_addr;
+                target_->begin_cmd_pub();
+                if (l + 1 == NUM_LAYERS && !draft_lm_q4_) mm_cmd_use_buf(ctx_, target_->weights().lm_head.buf);
+                mm_enc_begin(ctx_);
+                {
+                    struct { uint32_t B, H, pad; float eps; } pr{(uint32_t)B, (uint32_t)H, 0u, RMS_EPS};
+                    target_->dispatch_1d_pub(pso_rms_zc_,
+                                             {s_blk_h_.gpu_addr, send1, recv1, next_nw, s_blk_x_.gpu_addr},
+                                             &pr, sizeof(pr), (uint32_t)B, 1, 1, 256, 1, 1);
+                    mm_enc_barrier(ctx_);
+                }
+                if (l + 1 < NUM_LAYERS) {
+                    encode_draft_attn(l + 1, send0);
+                } else {
+                    encode_draft_lmhead();
+                }
+                mm_enc_end(ctx_);
+                mm_cmd_submit_pipelined(ctx_, c_mlp, g_next);
+
+                if (l + 1 < NUM_LAYERS) {
+                    if (rdma_stream_repost_recv(rdma_, 0) != 0) std::abort();
+                }
+
+                if (mm_wait_gpu_event(ctx_, g_mlp) != 0) std::abort();
+                if (rdma_stream_exchange_only(rdma_, 1) != 0) {
+                    fprintf(stderr, "[dspark] FATAL: stream mlp RDMA failed at L%d\n", l);
+                    std::abort();
+                }
+                mm_signal_cpu_event(ctx_, c_mlp);
+
+                if (l + 1 < NUM_LAYERS) {
+                    g_attn = g_next;
+                    c_attn = mm_alloc_cpu_ticket(ctx_);
+                    g_mlp  = mm_alloc_gpu_ticket(ctx_);
+                    target_->begin_cmd_pub();
+                    mm_enc_begin(ctx_);
+                    {
+                        struct { uint32_t B, H, pad; float eps; } pr{(uint32_t)B, (uint32_t)H, 0u, RMS_EPS};
+                        target_->dispatch_1d_pub(pso_rms_zc_,
+                                                 {s_blk_h_.gpu_addr, send0, recv0, layers_[l + 1].post_norm.gpu_addr, s_blk_x_.gpu_addr},
+                                                 &pr, sizeof(pr), (uint32_t)B, 1, 1, 256, 1, 1);
+                        mm_enc_barrier(ctx_);
+                    }
+                    encode_draft_mlp(l + 1, send1);
+                    mm_enc_end(ctx_);
+                    mm_cmd_submit_pipelined(ctx_, c_attn, g_mlp);
+
+                    if (rdma_stream_repost_recv(rdma_, 1) != 0) std::abort();
+                } else {
+                    if (mm_wait_gpu_event(ctx_, g_next) != 0) std::abort();
+                }
+            }
+            return;
+        }
+
+        // Layer 0 input_layernorm -> s_blk_x_ (single-rank / local-rank0 / fallback)
+        mm_cmd_set_bank(ctx_, target_->split_banks() ? 2 : 0);
+        target_->begin_cmd_pub();
+        if (!draft_lm_q4_) mm_cmd_use_buf(ctx_, target_->weights().lm_head.buf);
+        mm_enc_begin(ctx_);
+        {
+            struct { uint32_t B, H, do_add; float eps; } pr{(uint32_t)B, (uint32_t)H, 0u, RMS_EPS};
+            target_->dispatch_1d_pub(pso_rms_,
+                                     {s_blk_h_.gpu_addr, s_blk_h_.gpu_addr, layers_[0].input_norm.gpu_addr, s_blk_x_.gpu_addr},
+                                     &pr, sizeof(pr), (uint32_t)B, 1, 1, 256, 1, 1);
+            mm_enc_barrier(ctx_);
+        }
+
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            const auto& lw = layers_[l];
+            encode_draft_attn(l, rdma_send_gpu);
+            uint64_t o_red_gpu = rdma_send_gpu;
+            if (draft_ws_ > 1) {
+                mm_enc_end(ctx_);
+                mm_cmd_submit_and_wait(ctx_, nullptr);
+                if (rdma_allreduce_sum_bf16(rdma_, (const uint16_t*)rdma_send_buf(rdma_),
+                                            (uint16_t*)rdma_recv_buf(rdma_), (size_t)B * H) != 0) {
+                    fprintf(stderr, "[dspark] FATAL: attn RDMA failed at layer %d\n", l);
+                    std::abort();
+                }
+                o_red_gpu = rdma_recv_gpu;
+                target_->begin_cmd_pub();
+                if (l + 1 == NUM_LAYERS && !draft_lm_q4_) mm_cmd_use_buf(ctx_, target_->weights().lm_head.buf);
+                mm_enc_begin(ctx_);
+            } else {
+                mm_enc_barrier(ctx_);
+            }
+
+            {
+                struct { uint32_t B, H, do_add; float eps; } pr{(uint32_t)B, (uint32_t)H, 1u, RMS_EPS};
+                target_->dispatch_1d_pub(pso_rms_,
+                                         {s_blk_h_.gpu_addr, o_red_gpu, lw.post_norm.gpu_addr, s_blk_x_.gpu_addr},
+                                         &pr, sizeof(pr), (uint32_t)B, 1, 1, 256, 1, 1);
+                mm_enc_barrier(ctx_);
+            }
+
+            encode_draft_mlp(l, rdma_send_gpu);
             uint64_t d_red_gpu = rdma_send_gpu;
-            if (world_size_ > 1) {
+            if (draft_ws_ > 1) {
                 mm_enc_end(ctx_);
                 mm_cmd_submit_and_wait(ctx_, nullptr);
                 if (rdma_allreduce_sum_bf16(rdma_, (const uint16_t*)rdma_send_buf(rdma_),
@@ -1533,14 +1850,13 @@ private:
                     std::abort();
                 }
                 d_red_gpu = rdma_recv_gpu;
-                mm_cmd_begin(ctx_);
+                target_->begin_cmd_pub();
                 if (l + 1 == NUM_LAYERS) mm_cmd_use_buf(ctx_, target_->weights().lm_head.buf);
                 mm_enc_begin(ctx_);
             } else {
                 mm_enc_barrier(ctx_);
             }
 
-            // Fused residual add (h += down) + next layer input_norm (or final norm!) -> s_blk_x_
             uint64_t next_nw = (l + 1 < NUM_LAYERS) ? layers_[l + 1].input_norm.gpu_addr : w_final_norm_.gpu_addr;
             {
                 struct { uint32_t B, H, do_add; float eps; } pr{(uint32_t)B, (uint32_t)H, 1u, RMS_EPS};
@@ -1551,27 +1867,17 @@ private:
             }
         }
 
-        // 3. Base logits [B, V_local] FP32 through shared target lm_head!
         if (dprof) {
             mm_enc_end(ctx_);
             mm_cmd_submit_and_wait(ctx_, nullptr);
             double tn = now_s();
             dprof->l5_ms += (tn - t_stage) * 1000.0;
             t_stage = tn;
-            mm_cmd_begin(ctx_);
+            target_->begin_cmd_pub();
             mm_cmd_use_buf(ctx_, target_->weights().lm_head.buf);
             mm_enc_begin(ctx_);
         }
-        if (draft_lm_q4_ && w_lm_q_.gpu_addr) {
-            struct { uint32_t M, N, K, flags; } pl{(uint32_t)B, (uint32_t)v_loc_, (uint32_t)H, 0u};
-            MMPipeline* pso = (B == 8) ? pso_q4_f32_m8_2r_ : pso_q4_f32_mb_;
-            uint32_t tg = (B == 8) ? 128u : 64u;
-            target_->dispatch_1d_pub(pso, {s_blk_x_.gpu_addr, w_lm_q_.gpu_addr, w_lm_s_.gpu_addr, s_base_logits_.gpu_addr},
-                                     &pl, sizeof(pl), ((uint32_t)v_loc_ + 3u) / 4u, 1, 1, tg, 1, 1);
-        } else {
-            target_->encode_bf16_to_f32_matmul_pub(s_blk_x_.gpu_addr, target_->weights().lm_head.gpu_addr,
-                                                   s_base_logits_.gpu_addr, B, v_loc_, H, false, (B >= 9 && B < 16));
-        }
+        encode_draft_lmhead();
         mm_enc_end(ctx_);
         mm_cmd_submit_and_wait(ctx_, nullptr);
         if (dprof) {
@@ -1618,54 +1924,28 @@ private:
                     out_oracle->push_back(os);
                 }
                 if (conf_thresh_ > 0.0f && has_conf_head_) {
-                    if (rank_ == 0) {
+                    if (draft_rank_ == 0) {
                         float c = eval_step_confidence(step, prev_tok);
                         cum_conf *= c;
                         if (step >= 1 && (c < conf_thresh_ || cum_conf < conf_thresh_ * 0.4f)) {
                             stop_early = 1u;
                         }
                     }
-                    if (world_size_ > 1) {
+                    if (draft_ws_ > 1) {
                         rdma_broadcast(rdma_, &stop_early, sizeof(uint32_t), 0);
                     }
                 }
             } else {
-                uint64_t base_row_gpu = s_base_logits_.gpu_addr + (uint64_t)step * (uint64_t)v_loc_ * 4ull;
-                mm_cmd_begin(ctx_);
-                mm_enc_begin(ctx_);
-                {
-                    struct { uint32_t V_loc, rank, prev_tok, pad; } pm{
-                        (uint32_t)v_loc_, (uint32_t)MARKOV_RANK, prev_tok, 0u};
-                    target_->dispatch_1d_pub(pso_markov_add_,
-                                             {base_row_gpu, w_markov_w1_.gpu_addr, w_markov_w2_.gpu_addr, s_step_logits_.gpu_addr},
-                                             &pm, sizeof(pm), ((uint32_t)v_loc_ + 7u) / 8u, 1, 1, 64, 1, 1);
-                    mm_enc_barrier(ctx_);
-                }
-                {
-                    struct { uint32_t M, V_local, vocab_offset, k_out; } pt{
-                        1u, (uint32_t)v_loc_, (uint32_t)(rank_ * v_loc_), 64u};
-                    target_->dispatch_1d_pub(target_->pso_topk_local(),
-                                             {s_step_logits_.gpu_addr, target_->s_topk_local_gpu()},
-                                             &pt, sizeof(pt), 1, 1, 1, 1024, 1, 1);
-                }
-                mm_enc_end(ctx_);
-                mm_cmd_submit_and_wait(ctx_, nullptr);
-
-                LocalTopKOutput loc, peer;
-                std::memcpy(&loc, target_->topk_local_ptr(), sizeof(LocalTopKOutput));
-                if (world_size_ > 1) {
-                    rdma_exchange(rdma_, &loc, &peer, sizeof(LocalTopKOutput));
-                }
-                if (conf_thresh_ > 0.0f && has_conf_head_ && rank_ == 0) {
+                auto q_dist = eval_markov_full_dist(step, prev_tok, sp);
+                if (conf_thresh_ > 0.0f && has_conf_head_ && draft_rank_ == 0) {
                     float c = eval_step_confidence(step, prev_tok);
                     cum_conf *= c;
                     if (step >= 1 && (c < conf_thresh_ || cum_conf < conf_thresh_ * 0.4f)) {
                         stop_early = 1u;
                     }
                 }
-                auto q_dist = merged_prob_dist(loc, peer, sp);
-                if (rank_ == 0) picked = sample_from_map(q_dist);
-                if (world_size_ > 1) {
+                if (draft_rank_ == 0) picked = sample_from_map(q_dist);
+                if (draft_ws_ > 1) {
                     uint32_t msg[2] = {picked, stop_early};
                     rdma_broadcast(rdma_, msg, sizeof(msg), 0);
                     picked = msg[0];
@@ -1689,6 +1969,14 @@ private:
     RdmaContext* rdma_ = nullptr;
     int rank_ = 0;
     int world_size_ = 1;
+    int draft_rank_ = 0;
+    int draft_ws_ = 1;
+    bool local_rank0_ = false;
+    bool draft_stream_enabled_ = true;
+    int warm_layers_ = 12;
+    bool pld_enabled_ = true;
+    std::vector<uint16_t> anchor_emb_bf16_;
+    std::vector<uint16_t> mask_emb_bf16_;
     int hq_loc_ = 32;
     int hk_loc_ = 4;
     int i_loc_ = 8192;
@@ -1718,6 +2006,7 @@ private:
 
     MMPipeline* pso_embed_ = nullptr;
     MMPipeline* pso_rms_ = nullptr;
+    MMPipeline* pso_rms_zc_ = nullptr;
     MMPipeline* pso_ctx_kv_ = nullptr;
     MMPipeline* pso_blk_qk_rope_ = nullptr;
     MMPipeline* pso_attn_sk_ = nullptr;
@@ -1727,6 +2016,7 @@ private:
     MMPipeline* pso_markov_t4p1_ = nullptr;
     MMPipeline* pso_markov_t4p1_q8_ = nullptr;
     MMPipeline* pso_markov_t4p2_ = nullptr;
+    MMPipeline* pso_markov_t64p2_ = nullptr;
     MMPipeline* pso_q4_m8_2r_ = nullptr;
     MMPipeline* pso_q4_f32_m8_2r_ = nullptr;
     MMPipeline* pso_q4_mb_ = nullptr;

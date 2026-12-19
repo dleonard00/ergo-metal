@@ -9,6 +9,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <atomic>
 #include <vector>
 
 static uint64_t monotonic_ns(void) {
@@ -38,10 +40,10 @@ struct MMArgTable {
     id<MTL4ArgumentTable> table;
 };
 
-static constexpr size_t CONST_RING_SIZE = 4 * 1024 * 1024; // 4 MiB total (1 MiB per rotating CMD_RING slot)
-static constexpr int CMD_RING = 4; // Rotating (allocator, cmdbuf, const_slice) slots prevent Metal 4 async races
+static constexpr size_t CONST_RING_SIZE = 8 * 1024 * 1024; // 8 MiB total (1 MiB per rotating CMD_RING slot)
+static constexpr int CMD_RING = 8; // Rotating (allocator, cmdbuf, const_slice) slots for 1-ahead pipelining
 static constexpr size_t CONST_SLOT_SIZE = CONST_RING_SIZE / CMD_RING;
-static constexpr int NUM_BANKS = 3; // 0: layers 0..31 (~168 GiB), 1: layers 32..63 (~163 GiB), 2: dspark (~24 GiB)
+static constexpr int NUM_BANKS = 3; // 0: single-bank default (or L0..31 split), 1: L32..63 split, 2: dspark split
 
 struct MMContext {
     id<MTLDevice> device;
@@ -57,17 +59,84 @@ struct MMContext {
     id<MTL4CommandBuffer> cmdbuf; // active slot for current encoding
     int ring_idx;
     id<MTL4ComputeCommandEncoder> encoder;
-    id<MTLResidencySet> residency; // shared across all banks (~8 GiB: KV, scratch, dspark, RDMA)
-    id<MTLSharedEvent> event;
+    id<MTLResidencySet> residency; // shared across all banks (single-bank holds all weights + KV + dspark!)
+    id<MTLSharedEvent> event;      // GPU -> CPU completion event
+    id<MTLSharedEvent> cpu_event;  // CPU -> GPU RDMA-ready event (1-ahead pre-submission!)
     MTLSharedEventListener* listener;
     dispatch_queue_t event_queue;
     uint64_t event_counter;
+    uint64_t cpu_event_counter;
     uint64_t cmd_id;
 
     MMBuffer* const_buf;
     size_t const_offset;
     bool residency_dirty;
+    id<NSObject> latency_activity;
+
+    // Lightweight idle residency keepalive: prevents macOS 27's ~2.5s idle-unwire collector
+    // from unwiring the 314 GiB single-bank arena during idle server gaps between HTTP requests.
+    pthread_mutex_t queue_lock;
+    pthread_t ka_thread;
+    bool ka_started;
+    std::atomic<bool> ka_stop;
+    std::atomic<bool> ka_armed;
+    std::atomic<uint64_t> last_submit_ns;
+    id<MTL4CommandAllocator> ka_alloc;
+    id<MTL4CommandBuffer> ka_cb;
+    id<MTLSharedEvent> ka_event;
+    id<MTLComputePipelineState> ka_pso;
+    id<MTL4ArgumentTable> ka_at;
+    id<MTLBuffer> ka_buf;
+    uint64_t ka_counter;
 };
+
+static void* residency_keepalive_main(void* arg) {
+    MMContext* ctx = (MMContext*)arg;
+    while (!ctx->ka_stop.load(std::memory_order_acquire)) {
+        usleep(250000); // 250 ms poll
+        if (ctx->ka_stop.load(std::memory_order_acquire)) break;
+        if (!ctx->ka_armed.load(std::memory_order_acquire)) continue;
+        uint64_t now = monotonic_ns();
+        uint64_t last = ctx->last_submit_ns.load(std::memory_order_acquire);
+        if (now < last || (now - last) < 700000000ULL) continue; // active within 700 ms
+        if (pthread_mutex_trylock(&ctx->queue_lock) != 0) continue; // inference holds queue
+        uint64_t ticket = 0;
+        if (!ctx->ka_stop.load(std::memory_order_acquire) && ctx->queues[0] && ctx->residency &&
+            ctx->ka_alloc && ctx->ka_cb && ctx->ka_pso && ctx->ka_at) {
+            @autoreleasepool {
+                [ctx->ka_alloc reset];
+                [ctx->ka_cb beginCommandBufferWithAllocator:ctx->ka_alloc];
+                id<MTL4ComputeCommandEncoder> enc = [ctx->ka_cb computeCommandEncoder];
+                [enc setComputePipelineState:ctx->ka_pso];
+                [enc setArgumentTable:ctx->ka_at];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                [enc endEncoding];
+                [ctx->ka_cb endCommandBuffer];
+                id<MTL4CommandBuffer> cbs[1] = { ctx->ka_cb };
+                [ctx->queues[0] commit:cbs count:1];
+                ticket = ++ctx->ka_counter;
+                [ctx->queues[0] signalEvent:ctx->ka_event value:ticket];
+                ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
+            }
+        }
+        pthread_mutex_unlock(&ctx->queue_lock);
+        if (ticket > 0) {
+            @autoreleasepool {
+                [ctx->ka_event waitUntilSignaledValue:ticket timeoutMS:5000];
+            }
+        }
+    }
+    return nullptr;
+}
+
+static NSString* strip_common_includes(NSString* src) {
+    if (!src) return @"";
+    NSString* s = [src stringByReplacingOccurrencesOfString:@"#include \"common.metal\"" withString:@""];
+    s = [s stringByReplacingOccurrencesOfString:@"#include <metal_tensor>" withString:@""];
+    s = [s stringByReplacingOccurrencesOfString:@"#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>" withString:@""];
+    s = [s stringByReplacingOccurrencesOfString:@"using namespace mpp::tensor_ops;" withString:@""];
+    return s;
+}
 
 extern "C" {
 
@@ -82,12 +151,54 @@ MMContext* mm_init(const char* metallib_path) {
         NSError* err = nil;
         id<MTLLibrary> lib = nil;
         if (metallib_path && metallib_path[0] != '\0') {
-            NSURL* url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:metallib_path]];
-            lib = [dev newLibraryWithURL:url error:&err];
+            NSString* pathStr = [NSString stringWithUTF8String:metallib_path];
+            BOOL isDir = NO;
+            BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:pathStr isDirectory:&isDir];
+            const char* force_rt = getenv("ERGO_RUNTIME_METAL");
+            if (exists && !isDir && [pathStr hasSuffix:@".metallib"] && !(force_rt && atoi(force_rt) == 1)) {
+                NSURL* url = [NSURL fileURLWithPath:pathStr];
+                lib = [dev newLibraryWithURL:url error:&err];
+            }
             if (!lib) {
-                fprintf(stderr, "[metal] Failed to load metallib '%s': %s\n",
-                        metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
-                return nullptr;
+                // Zero-Xcode runtime Metal 4.1 compilation fallback (works with CommandLineTools only!)
+                NSString* metalDir = isDir ? pathStr : [[pathStr stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"../metal"];
+                if (![[NSFileManager defaultManager] fileExistsAtPath:[metalDir stringByAppendingPathComponent:@"common.metal"]]) {
+                    metalDir = [[pathStr stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"metal"];
+                }
+                NSString* cSrc = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"common.metal"]
+                                                           encoding:NSUTF8StringEncoding error:&err];
+                NSString* k1   = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"kernels_ergo.metal"]
+                                                           encoding:NSUTF8StringEncoding error:&err];
+                NSString* k2   = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"kernels_prefill.metal"]
+                                                           encoding:NSUTF8StringEncoding error:&err];
+                NSString* k3   = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"kernels_dspark.metal"]
+                                                           encoding:NSUTF8StringEncoding error:&err];
+                NSString* k4   = [NSString stringWithContentsOfFile:[metalDir stringByAppendingPathComponent:@"kernels_r2.metal"]
+                                                           encoding:NSUTF8StringEncoding error:nil];
+                if (cSrc && k1 && k2 && k3) {
+                    NSString* header = @"#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;\n";
+                    NSString* combined = [NSString stringWithFormat:@"%@\n%@\n%@\n%@\n%@\n%@\n",
+                                          cSrc, header,
+                                          strip_common_includes(k1),
+                                          strip_common_includes(k2),
+                                          strip_common_includes(k3),
+                                          strip_common_includes(k4)];
+                    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+                    opts.languageVersion = MTLLanguageVersion4_0;
+                    if (@available(macOS 26.0, *)) {
+                        opts.languageVersion = (MTLLanguageVersion)0x40001; // Metal 4.1
+                    }
+                    opts.mathMode = MTLMathModeFast;
+                    lib = [dev newLibraryWithSource:combined options:opts error:&err];
+                    if (lib) {
+                        fprintf(stderr, "[metal] Compiled Metal 4.1 library at runtime from %s\n", metalDir.UTF8String);
+                    }
+                }
+                if (!lib) {
+                    fprintf(stderr, "[metal] Failed to load/compile Metal library '%s': %s\n",
+                            metallib_path, err ? err.localizedDescription.UTF8String : "unknown");
+                    return nullptr;
+                }
             }
         }
 
@@ -139,11 +250,12 @@ MMContext* mm_init(const char* metallib_path) {
         }
 
         id<MTLSharedEvent> ev = [dev newSharedEvent];
-        if (!ev) {
+        id<MTLSharedEvent> cpu_ev = [dev newSharedEvent];
+        if (!ev || !cpu_ev) {
             fprintf(stderr, "[metal] newSharedEvent failed\n");
             return nullptr;
         }
-        dispatch_queue_t eq = dispatch_queue_create("com.muse-spark-metal.event", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_t eq = dispatch_queue_create("com.ergo-metal.event", DISPATCH_QUEUE_SERIAL);
         MTLSharedEventListener* listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:eq];
 
         MMContext* ctx = new MMContext();
@@ -166,13 +278,57 @@ MMContext* mm_init(const char* metallib_path) {
         ctx->encoder = nil;
         ctx->residency = res;
         ctx->event = ev;
+        ctx->cpu_event = cpu_ev;
         ctx->listener = listener;
         ctx->event_queue = eq;
         ctx->event_counter = 0;
+        ctx->cpu_event_counter = 0;
         ctx->cmd_id = 0;
         ctx->const_buf = nullptr;
         ctx->const_offset = 0;
         ctx->residency_dirty = false;
+        ctx->latency_activity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiated | NSActivityLatencyCritical | NSActivityIdleSystemSleepDisabled)
+                              reason:@"ergo-metal TP=2 realtime Metal4 inference"];
+
+        pthread_mutex_init(&ctx->queue_lock, nullptr);
+        ctx->ka_started = false;
+        ctx->ka_stop.store(false, std::memory_order_relaxed);
+        ctx->ka_armed.store(false, std::memory_order_relaxed);
+        ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_relaxed);
+        ctx->ka_alloc = [dev newCommandAllocator];
+        ctx->ka_cb = [dev newCommandBuffer];
+        ctx->ka_event = [dev newSharedEvent];
+        ctx->ka_pso = nil;
+        ctx->ka_at = nil;
+        ctx->ka_buf = nil;
+        ctx->ka_counter = 0;
+        {
+            NSString* ka_src = @"#include <metal_stdlib>\nusing namespace metal;\nkernel void mm_ka_noop(device uint* out [[buffer(0)]], uint tid [[thread_position_in_grid]]) { if (tid == 0) out[0] += 1u; }\n";
+            NSError* ka_err = nil;
+            id<MTLLibrary> ka_lib = [dev newLibraryWithSource:ka_src options:nil error:&ka_err];
+            id<MTLFunction> ka_fn = ka_lib ? [ka_lib newFunctionWithName:@"mm_ka_noop"] : nil;
+            if (ka_fn) {
+                ctx->ka_pso = [dev newComputePipelineStateWithFunction:ka_fn error:&ka_err];
+            }
+            MTL4ArgumentTableDescriptor* katd = [[MTL4ArgumentTableDescriptor alloc] init];
+            katd.maxBufferBindCount = 1;
+            katd.maxTextureBindCount = 0;
+            katd.maxSamplerStateBindCount = 0;
+            katd.initializeBindings = YES;
+            ctx->ka_at = [dev newArgumentTableWithDescriptor:katd error:&ka_err];
+            ctx->ka_buf = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+            if (ctx->ka_at && ctx->ka_buf) {
+                [ctx->residency addAllocation:ctx->ka_buf];
+                ctx->residency_dirty = true;
+                [ctx->ka_at setAddress:ctx->ka_buf.gpuAddress atIndex:0];
+            }
+        }
+        if (ctx->ka_alloc && ctx->ka_cb && ctx->ka_event && ctx->ka_pso && ctx->ka_at && ctx->ka_buf) {
+            if (pthread_create(&ctx->ka_thread, nullptr, residency_keepalive_main, ctx) == 0) {
+                ctx->ka_started = true;
+            }
+        }
 
         ctx->const_buf = mm_buf_alloc(ctx, CONST_RING_SIZE);
         if (!ctx->const_buf) {
@@ -186,10 +342,25 @@ MMContext* mm_init(const char* metallib_path) {
 
 void mm_residency_release(MMContext* ctx) {
     if (!ctx) return;
+    if (ctx->ka_started) {
+        ctx->ka_stop.store(true, std::memory_order_release);
+        pthread_join(ctx->ka_thread, nullptr);
+        ctx->ka_started = false;
+    }
     @autoreleasepool {
+        pthread_mutex_lock(&ctx->queue_lock);
+        if (ctx->ka_event && ctx->ka_counter > 0 && ctx->ka_event.signaledValue < ctx->ka_counter) {
+            [ctx->ka_event waitUntilSignaledValue:ctx->ka_counter timeoutMS:5000];
+        }
         if (ctx->event && ctx->event_counter > 0 && ctx->event.signaledValue < ctx->event_counter) {
             [ctx->event waitUntilSignaledValue:ctx->event_counter timeoutMS:10000];
         }
+        ctx->ka_cb = nil;
+        ctx->ka_alloc = nil;
+        ctx->ka_event = nil;
+        ctx->ka_pso = nil;
+        ctx->ka_at = nil;
+        ctx->ka_buf = nil;
         ctx->encoder = nil;
         ctx->cmdbuf = nil;
         for (int i = 0; i < CMD_RING; i++) {
@@ -220,6 +391,12 @@ void mm_residency_release(MMContext* ctx) {
             ctx->residency_dirty = false;
             ctx->residency = nil;
         }
+        ctx->ka_armed.store(false, std::memory_order_release);
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
+        }
+        pthread_mutex_unlock(&ctx->queue_lock);
     }
 }
 
@@ -232,12 +409,18 @@ void mm_destroy(MMContext* ctx) {
             delete ctx->const_buf;
             ctx->const_buf = nullptr;
         }
+        if (ctx->latency_activity) {
+            [[NSProcessInfo processInfo] endActivity:ctx->latency_activity];
+            ctx->latency_activity = nil;
+        }
         ctx->queue = nil;
         ctx->residency = nil;
         ctx->listener = nil;
         ctx->event = nil;
+        ctx->cpu_event = nil;
         ctx->library = nil;
         ctx->device = nil;
+        pthread_mutex_destroy(&ctx->queue_lock);
         delete ctx;
     }
 }
@@ -265,8 +448,12 @@ MMBuffer* mm_buf_alloc(MMContext* ctx, size_t size) {
             fprintf(stderr, "[metal] newBufferWithLength(%zu) failed\n", size);
             return nullptr;
         }
-        [ctx->residency addAllocation:b];
-        ctx->residency_dirty = true;
+        pthread_mutex_lock(&ctx->queue_lock);
+        if (ctx->residency) {
+            [ctx->residency addAllocation:b];
+            ctx->residency_dirty = true;
+        }
+        pthread_mutex_unlock(&ctx->queue_lock);
 
         MMBuffer* out = new MMBuffer();
         out->buf = b;
@@ -288,8 +475,10 @@ MMBuffer* mm_buf_alloc_bank(MMContext* ctx, size_t size, int bank) {
             fprintf(stderr, "[metal] newBufferWithLength(bank %d, %zu) failed\n", bank, size);
             return nullptr;
         }
+        pthread_mutex_lock(&ctx->queue_lock);
         [ctx->bank_res[bank] addAllocation:b];
         ctx->bank_dirty[bank] = true;
+        pthread_mutex_unlock(&ctx->queue_lock);
 
         MMBuffer* out = new MMBuffer();
         out->buf = b;
@@ -305,8 +494,10 @@ MMBuffer* mm_buf_alloc_bank(MMContext* ctx, size_t size, int bank) {
 void mm_buf_attach_bank(MMContext* ctx, MMBuffer* buf, int bank) {
     if (!ctx || !buf || !buf->buf || bank < 0 || bank >= NUM_BANKS) return;
     @autoreleasepool {
+        pthread_mutex_lock(&ctx->queue_lock);
         [ctx->bank_res[bank] addAllocation:buf->buf];
         ctx->bank_dirty[bank] = true;
+        pthread_mutex_unlock(&ctx->queue_lock);
     }
 }
 
@@ -367,8 +558,12 @@ MMBuffer* mm_buf_wrap_nocopy(MMContext* ctx, void* aligned_ptr, size_t size) {
             fprintf(stderr, "[metal] newBufferWithBytesNoCopy(%p, %zu) failed\n", aligned_ptr, size);
             return nullptr;
         }
-        [ctx->residency addAllocation:b];
-        ctx->residency_dirty = true;
+        pthread_mutex_lock(&ctx->queue_lock);
+        if (ctx->residency) {
+            [ctx->residency addAllocation:b];
+            ctx->residency_dirty = true;
+        }
+        pthread_mutex_unlock(&ctx->queue_lock);
 
         MMBuffer* out = new MMBuffer();
         out->buf = b;
@@ -390,6 +585,7 @@ void mm_buf_free(MMContext* ctx, MMBuffer* buf) {
             [buf->slab_res endResidency];
             buf->slab_res = nil;
         } else if (ctx && buf->buf) {
+            pthread_mutex_lock(&ctx->queue_lock);
             if (ctx->residency) {
                 [ctx->residency removeAllocation:buf->buf];
                 ctx->residency_dirty = true;
@@ -400,6 +596,7 @@ void mm_buf_free(MMContext* ctx, MMBuffer* buf) {
                     ctx->bank_dirty[b] = true;
                 }
             }
+            pthread_mutex_unlock(&ctx->queue_lock);
         }
         buf->buf = nil;
         delete buf;
@@ -421,10 +618,13 @@ size_t mm_buf_size(const MMBuffer* buf) {
 int mm_residency_commit(MMContext* ctx) {
     if (!ctx) return -1;
     @autoreleasepool {
-        if (ctx->residency_dirty) {
+        pthread_mutex_lock(&ctx->queue_lock);
+        if (ctx->residency_dirty && ctx->residency) {
             [ctx->residency commit];
             [ctx->residency requestResidency];
             ctx->residency_dirty = false;
+            ctx->ka_armed.store(true, std::memory_order_release);
+            ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
         }
         for (int b = 0; b < NUM_BANKS; ++b) {
             if (ctx->bank_dirty[b] && ctx->bank_res[b]) {
@@ -433,6 +633,7 @@ int mm_residency_commit(MMContext* ctx) {
                 ctx->bank_dirty[b] = false;
             }
         }
+        pthread_mutex_unlock(&ctx->queue_lock);
         return 0;
     }
 }
@@ -535,13 +736,8 @@ uint64_t mm_push_constants(MMContext* ctx, const void* data, size_t size) {
 int mm_cmd_begin(MMContext* ctx) {
     if (!ctx) return -1;
     @autoreleasepool {
-        if (ctx->residency_dirty) {
-            [ctx->residency commit];
-            ctx->residency_dirty = false;
-        }
-        if (ctx->bank_dirty[ctx->active_bank] && ctx->bank_res[ctx->active_bank]) {
-            [ctx->bank_res[ctx->active_bank] commit];
-            ctx->bank_dirty[ctx->active_bank] = false;
+        if (ctx->residency_dirty || ctx->bank_dirty[ctx->active_bank]) {
+            mm_residency_commit(ctx);
         }
         ctx->ring_idx = (ctx->ring_idx + 1) % CMD_RING;
         ctx->cmd_id++;
@@ -633,7 +829,10 @@ uint64_t mm_cmd_submit_async(MMContext* ctx) {
             }
             dispatch_semaphore_signal(sem);
         }];
+        pthread_mutex_lock(&ctx->queue_lock);
         [ctx->queue commit:cbs count:1 options:opts];
+        ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
+        pthread_mutex_unlock(&ctx->queue_lock);
         return (uint64_t)(slot + 1);
     }
 }
@@ -654,33 +853,82 @@ void mm_set_qos_interactive(void) {
     setpriority(PRIO_DARWIN_PROCESS, 0, 0);
 }
 
+static uint64_t spin_wait_ns(void) {
+    static int64_t cached = -1;
+    if (cached < 0) {
+        const char* env = getenv("ERGO_SPIN_WAIT_MS");
+        int ms = env ? atoi(env) : 5;
+        if (ms < 0) ms = 0;
+        if (ms > 100) ms = 100;
+        cached = (int64_t)ms * 1000000LL;
+    }
+    return (uint64_t)cached;
+}
+
+uint64_t mm_alloc_gpu_ticket(MMContext* ctx) {
+    return ctx ? (++ctx->event_counter) : 0;
+}
+
+uint64_t mm_alloc_cpu_ticket(MMContext* ctx) {
+    return ctx ? (++ctx->cpu_event_counter) : 0;
+}
+
+void mm_cmd_submit_pipelined(MMContext* ctx, uint64_t wait_cpu_val, uint64_t signal_gpu_val) {
+    if (!ctx) return;
+    [ctx->cmdbuf endCommandBuffer];
+    id<MTL4CommandBuffer> cbs[1] = { ctx->cmdbuf };
+    pthread_mutex_lock(&ctx->queue_lock);
+    if (wait_cpu_val > 0) {
+        [ctx->queue waitForEvent:ctx->cpu_event value:wait_cpu_val];
+    }
+    [ctx->queue commit:cbs count:1];
+    if (signal_gpu_val > 0) {
+        [ctx->queue signalEvent:ctx->event value:signal_gpu_val];
+    }
+    ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
+    pthread_mutex_unlock(&ctx->queue_lock);
+}
+
+int mm_wait_gpu_event(MMContext* ctx, uint64_t target) {
+    if (!ctx || target == 0) return 0;
+    const uint64_t spin_budget = spin_wait_ns();
+    uint64_t spin_start = spin_budget ? monotonic_ns() : 0ULL;
+    while (ctx->event.signaledValue < target) {
+        if (spin_budget == 0ULL || (monotonic_ns() - spin_start) > spin_budget) {
+            if (![ctx->event waitUntilSignaledValue:target timeoutMS:60000]) {
+                fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s) target=%llu cur=%llu\n",
+                        (unsigned long long)target, (unsigned long long)ctx->event.signaledValue);
+                return -1;
+            }
+            break;
+        }
+        #if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+        #endif
+    }
+    return 0;
+}
+
+void mm_signal_cpu_event(MMContext* ctx, uint64_t val) {
+    if (!ctx || val == 0) return;
+    ctx->cpu_event.signaledValue = val;
+}
+
 int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
     if (!ctx) return -1;
-    // Ultra-low-latency MTLSharedEvent spin-wait path (safe with 3-Bank Split-Queue Residency:
-    // every bank <= 185 GiB, so commit + signalEvent <= 370 GiB << 480 GiB maxWired!).
     if (!timing) {
         [ctx->cmdbuf endCommandBuffer];
         id<MTL4CommandBuffer> cbs[1] = { ctx->cmdbuf };
+        pthread_mutex_lock(&ctx->queue_lock);
         uint64_t target = ++ctx->event_counter;
         [ctx->queue commit:cbs count:1];
         [ctx->queue signalEvent:ctx->event value:target];
-        uint64_t spin_start = monotonic_ns();
-        while (ctx->event.signaledValue < target) {
-            if ((monotonic_ns() - spin_start) > 5000000ULL) {
-                if (![ctx->event waitUntilSignaledValue:target timeoutMS:60000]) {
-                    fprintf(stderr, "[metal] FATAL: MTLSharedEvent wait timeout (60s)\n");
-                    return -1;
-                }
-                break;
-            }
-            #if defined(__aarch64__)
-            asm volatile("yield" ::: "memory");
-            #endif
-        }
-        return 0;
+        ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
+        pthread_mutex_unlock(&ctx->queue_lock);
+        return mm_wait_gpu_event(ctx, target);
     }
     @autoreleasepool {
-        uint64_t t0 = timing ? monotonic_ns() : 0;
+        uint64_t t0 = monotonic_ns();
         [ctx->cmdbuf endCommandBuffer];
         id<MTL4CommandBuffer> cbs[1] = { ctx->cmdbuf };
 
@@ -701,8 +949,11 @@ int mm_cmd_submit_and_wait(MMContext* ctx, MMCommitTiming* timing) {
             }
             dispatch_semaphore_signal(sem);
         }];
+        pthread_mutex_lock(&ctx->queue_lock);
         [ctx->queue commit:cbs count:1 options:opts];
-        uint64_t t_after_sub = timing ? monotonic_ns() : 0;
+        ctx->last_submit_ns.store(monotonic_ns(), std::memory_order_release);
+        pthread_mutex_unlock(&ctx->queue_lock);
+        uint64_t t_after_sub = monotonic_ns();
         if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC)) != 0) {
             fprintf(stderr, "[metal] FATAL: Commit feedback wait timeout (60s)\n");
             return -1;

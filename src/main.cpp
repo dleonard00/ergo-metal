@@ -45,6 +45,7 @@ static void print_usage() {
         "  --host <ip>            HTTP bind host (default 0.0.0.0)\n"
         "  --port <port>          HTTP bind port (default 8092)\n"
         "  --ctx <n>              Max global KV context length (default 65536)\n"
+        "  --slots <n>            Concurrent KV slots for continuous batching (default 4 for serve, 1 otherwise)\n"
         "  --chunk <n>            Prefill chunk size (default 4096)\n"
         "  --moe-prefill-min <n>  Crossover to NAX BM=32 MoE prefill (default 161)\n"
         "  --model-id <name>      Public OpenAI model id (default Ergo)\n"
@@ -78,6 +79,7 @@ int main(int argc, char** argv) {
     bool draft_lm_q4 = false;
     bool draft_markov_q8 = true;
     EngineConfig ecfg;
+    if (cmd == "serve") ecfg.num_slots = 4;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -108,6 +110,7 @@ int main(int argc, char** argv) {
         else if (a == "--host") host = need("--host");
         else if (a == "--port") http_port = std::stoi(need("--port"));
         else if (a == "--ctx") ecfg.max_ctx = std::stoi(need("--ctx"));
+        else if (a == "--slots") ecfg.num_slots = std::stoi(need("--slots"));
         else if (a == "--chunk") ecfg.chunk_size = std::stoi(need("--chunk"));
         else if (a == "--moe-prefill-min") ecfg.moe_prefill_min = std::stoi(need("--moe-prefill-min"));
         else if (a == "--pipe-min") ecfg.pipe_prefill_min = std::stoi(need("--pipe-min"));

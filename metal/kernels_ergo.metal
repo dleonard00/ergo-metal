@@ -372,7 +372,7 @@ struct QkNormRopeParams {
     float rope_theta;     // 1000000.0f
     float eps;            // 1e-12f
     uint32_t is_tree;     // 0 = sequential [pos_offset + b]; 1 = tree RoPE pos tree_pos[b], slot pos_offset + b
-    uint32_t _pad_t;
+    uint32_t q_hm_layout; // 0 = [B, HQ, 128]; 1 = [HQ, B, 128] (for FlashPrefill v4 direct-Q!)
     uint32_t tree_pos[16];
 };
 
@@ -433,7 +433,9 @@ kernel void qk_norm_rope_kv_write(
     }
 
     if (is_q) {
-        device bfloat* dst = q_out + ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)h_idx) * 128ull;
+        device bfloat* dst = (p.q_hm_layout != 0u)
+            ? (q_out + ((uint64_t)h_idx * (uint64_t)p.B + (uint64_t)b) * 128ull)
+            : (q_out + ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)h_idx) * 128ull);
         dst[i0] = (bfloat)a0;     dst[i0 + 1u] = (bfloat)a1;
         dst[i1] = (bfloat)b0;     dst[i1 + 1u] = (bfloat)b1;
     } else {

@@ -1314,10 +1314,8 @@ kernel void qk_norm_rope_kv_write_slots_r2(
 
     uint pos = p.slot_pos[b];
     if (p.is_local != 0u) {
-        float freq0 = 1.0f / metal::precise::pow(p.rope_theta, (float)i0 * (1.0f / 128.0f));
-        float freq1 = 1.0f / metal::precise::pow(p.rope_theta, (float)i1 * (1.0f / 128.0f));
-        float ang0 = (float)pos * freq0;
-        float ang1 = (float)pos * freq1;
+        float ang0 = rope_angle_d128(pos, lane, p.rope_theta);
+        float ang1 = rope_angle_d128(pos, lane + 32u, p.rope_theta);
         float c0 = metal::precise::cos(ang0), s0 = metal::precise::sin(ang0);
         float c1 = metal::precise::cos(ang1), s1 = metal::precise::sin(ang1);
         float ra0 = a0 * c0 - a1 * s0;

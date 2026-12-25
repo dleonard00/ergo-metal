@@ -7,6 +7,7 @@ zig-out/
 *.air
 *.o
 *.a
+*.baseline
 
 # Python & caches
 .venv/
@@ -17,6 +18,7 @@ __pycache__/
 # Runtime logs, caches, env & PID files
 logs/
 cache/
+scratch/
 .env
 *.pid
 *.log

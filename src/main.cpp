@@ -44,7 +44,7 @@ static void print_usage() {
         "  --rdma-dev3 <dev>      Fourth RDMA device (default rdma_en2)\n"
         "  --host <ip>            HTTP bind host (default 0.0.0.0)\n"
         "  --port <port>          HTTP bind port (default 8092)\n"
-        "  --ctx <n>              Max global KV context length (default 65536)\n"
+        "  --ctx <n>              Max global KV context length (default 1048576)\n"
         "  --slots <n>            Concurrent KV slots for continuous batching (default 16 for serve, 1 otherwise)\n"
         "  --chunk <n>            Prefill chunk size (default 4096)\n"
         "  --moe-prefill-min <n>  Crossover to NAX BM=32 MoE prefill (default 161)\n"
@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
     bool draft_lm_q4 = false;
     bool draft_markov_q8 = true;
     EngineConfig ecfg;
-    if (cmd == "serve") { ecfg.num_slots = 16; ecfg.max_ctx = 131072; }
+    if (cmd == "serve") { ecfg.num_slots = 16; ecfg.max_ctx = 1048576; }
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];

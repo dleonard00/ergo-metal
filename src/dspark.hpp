@@ -532,17 +532,26 @@ public:
 
         target_->truncate_prefix(match);
         truncate_prefix(match);
+        if (!target_->ensure_slot_pages(0, (int)prompt.size())) {
+            fprintf(stderr, "[dspark] FATAL: rank %d out of Global KV pages for prompt len %zu\n",
+                    rank_, prompt.size());
+            std::abort();
+        }
 
         int rem = (int)prompt.size() - match;
         int pos = match;
+        const int draft_inject_start = std::max(0, (int)prompt.size() - KV_CAP);
 
         double t0 = now_s();
         while (rem > 0) {
             int chunk = std::min(rem, target_->effective_chunk_size(pos));
             bool need_logits = (rem == chunk);
             target_->forward_tokens(prompt.data() + pos, chunk, pos, need_logits ? 1 : 0, nullptr, 0, nullptr, sp.temperature <= 0.0f);
-            // Inject this chunk's captured [chunk, 5*8192] target hiddens into Draft KV cache!
-            inject_context(target_->aux_concat_gpu(), chunk, pos);
+            // Only inject target aux hiddens that survive inside DSpark's 32,768-token sliding ring!
+            // 100% bit-exact draft KV state, skipping 97% of wasted injections on 512K-1M prompts!
+            if (pos + chunk > draft_inject_start) {
+                inject_context(target_->aux_concat_gpu(), chunk, pos);
+            }
             target_->append_cached_tokens(prompt.data() + pos, chunk);
             for (int i = 0; i < chunk; ++i) cached_tokens_.push_back(prompt[pos + i]);
             cached_ctx_len_ += chunk;
@@ -636,9 +645,15 @@ public:
             cached_ctx_len_ + std::min(16, spec_tree_budget_) <= target_->max_ctx()) {
             return spec_step_tree(anchor_tok, sp, max_new_tokens);
         }
-        int K = std::min(spec_k_, std::max(1, max_new_tokens - 1));
-        if (max_new_tokens <= 1) {
-            // Only 1 token left to generate — single target decode step is exact & optimal
+        int ctx_rem = target_->max_ctx() - cached_ctx_len_ - 1;
+        int K_ctx_cap = spec_k_;
+        // Roofline-optimal K cap at ultra-long global contexts (>=256K) where KV bandwidth dominates verify:
+        if (cached_ctx_len_ >= 786432)      K_ctx_cap = std::min(K_ctx_cap, 2);
+        else if (cached_ctx_len_ >= 524288) K_ctx_cap = std::min(K_ctx_cap, 3);
+        else if (cached_ctx_len_ >= 262144) K_ctx_cap = std::min(K_ctx_cap, 4);
+        int K = std::min(K_ctx_cap, std::min(std::max(0, max_new_tokens - 1), std::max(0, ctx_rem)));
+        if (max_new_tokens <= 1 || K <= 0) {
+            // Only 1 token left to generate (or at max_ctx boundary) — single target decode step is exact & optimal
             uint32_t tok = target_->decode_step_and_sample(anchor_tok, sp);
             inject_context(target_->aux_concat_gpu(), 1, cached_ctx_len_);
             cached_tokens_.push_back(anchor_tok);
@@ -654,8 +669,9 @@ public:
         std::vector<std::unordered_map<uint32_t, double>> draft_probs; // populated only when T > 0
         int K_eff = 0;
         bool used_pld = false;
-        int K_pld_cap = std::min(23, std::min(std::max(1, max_new_tokens - 1),
-                                              std::max(1, target_->max_ctx() - cached_ctx_len_ - 1)));
+        int pld_max = (cached_ctx_len_ >= 262144) ? 8 : 23;
+        int K_pld_cap = std::min(pld_max, std::min(std::max(1, max_new_tokens - 1),
+                                                   std::max(1, ctx_rem)));
 
         if (local_rank0_ && world_size_ > 1) {
             prepare_anchor_and_warm(anchor_tok);

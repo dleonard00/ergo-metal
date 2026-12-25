@@ -1,6 +1,7 @@
 #pragma once
 #include <arpa/inet.h>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <csignal>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <netinet/tcp.h>
 #include <random>
 #include <string>
+#include <strings.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -27,18 +29,19 @@ namespace ergo {
 
 // Unified scheduler command sent from Rank 0 to Rank 1 over TCP side-channel (0% idle CPU on Rank 1!)
 //   op = 0: shutdown
-//   op = 1: PREFILL_SLOT   (slot_ids[0], slot_span[0], prompt_len, sp[0] + prompt_ids[prompt_len])
-//   op = 2: DECODE_BATCH   (count=B, slot_ids[0..B-1], tok_ids[0..B-1], sp[0..B-1])
-//   op = 3: DSPARK_PREFILL (slot_span[0], prompt_len, sp[0] + prompt_ids[prompt_len] on slot 0)
-//   op = 4: DSPARK_STEP    (tok_ids[0]=anchor, max_tokens=rem, sp[0] on slot 0)
-//   op = 5: PREFILL_BATCH  (count=N, slot_ids[0..N-1], slot_span[0..N-1], prompt_lens[0..N-1], sp[0..N-1] + packed prompts)
+//   op = 1: PREFILL_SLOT   (evict_mask, slot_ids[0], prompt_len, sp[0] + prompt_ids[prompt_len])
+//   op = 2: DECODE_BATCH   (evict_mask, count=B, slot_ids[0..B-1], tok_ids[0..B-1], sp[0..B-1])
+//   op = 3: DSPARK_PREFILL (evict_mask, prompt_len, sp[0] + prompt_ids[prompt_len] on slot 0)
+//   op = 4: DSPARK_STEP    (evict_mask, tok_ids[0]=anchor, max_tokens=rem, sp[0] on slot 0)
+//   op = 5: PREFILL_BATCH  (evict_mask, count=N, slot_ids[0..N-1], prompt_lens[0..N-1], sp[0..N-1] + packed prompts)
 struct ClusterCommand {
     uint32_t op;
     uint32_t count;
     uint32_t prompt_len;
     uint32_t max_tokens;
+    uint32_t evict_mask;
+    uint32_t _pad0;
     uint32_t slot_ids[16];
-    uint32_t slot_span[16];
     uint32_t prompt_lens[16];
     uint32_t tok_ids[16];
     float temperature[16];
@@ -419,6 +422,16 @@ public:
             if (rdma_ctrl_broadcast(engine_.rdma(), &cmd, sizeof(cmd)) != 0) break;
             if (cmd.op == 0) break;
 
+            // Keep lazy Global KV page pool 100% synchronized with Rank 0 evictions!
+            if (cmd.evict_mask != 0u) {
+                for (int s = 0; s < engine_.num_slots(); ++s) {
+                    if (cmd.evict_mask & (1u << s)) {
+                        engine_.release_slot_pages(s);
+                        if (s == 0 && dspark_) dspark_->reset_cache();
+                    }
+                }
+            }
+
             if (cmd.op == 1) {
                 // PREFILL_SLOT
                 std::vector<uint32_t> prompt(cmd.prompt_len);
@@ -426,8 +439,6 @@ public:
                     if (rdma_ctrl_broadcast(engine_.rdma(), prompt.data(), cmd.prompt_len * sizeof(uint32_t)) != 0) break;
                 }
                 int sid = (int)cmd.slot_ids[0];
-                int span = std::max(1, (int)cmd.slot_span[0]);
-                for (int k = 1; k < span; ++k) engine_.reset_cache(sid + k);
                 if (sid == 0 && dspark_) dspark_->reset_cache();
                 SampleParams sp{cmd.temperature[0], cmd.top_p[0], cmd.top_k[0], cmd.seed[0]};
                 slot_rngs[sid].seed(sp.seed);
@@ -448,8 +459,6 @@ public:
                 if (cmd.prompt_len > 0) {
                     if (rdma_ctrl_broadcast(engine_.rdma(), prompt.data(), cmd.prompt_len * sizeof(uint32_t)) != 0) break;
                 }
-                int span = std::max(1, (int)cmd.slot_span[0]);
-                for (int k = 1; k < span; ++k) engine_.reset_cache(k);
                 SampleParams sp{cmd.temperature[0], cmd.top_p[0], cmd.top_k[0], cmd.seed[0]};
                 engine_.seed_rng(sp.seed);
                 slot_rngs[0].seed(sp.seed);
@@ -478,8 +487,6 @@ public:
                 size_t off = 0;
                 for (int i = 0; i < N; ++i) {
                     int sid = (int)cmd.slot_ids[i];
-                    int span = std::max(1, (int)cmd.slot_span[i]);
-                    for (int k = 1; k < span; ++k) engine_.reset_cache(sid + k);
                     if (sid == 0 && dspark_) dspark_->reset_cache();
                     size_t len = (size_t)cmd.prompt_lens[i];
                     prompts[i].assign(packed.begin() + off, packed.begin() + off + len);
@@ -520,8 +527,9 @@ public:
         timeval tv{0, 200000};
         setsockopt(sfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-        fprintf(stderr, "[server] Listening on http://%s:%d/v1 (model: %s, slots: %d, dspark: %s)\n",
-                host.c_str(), port, model_id_.c_str(), engine_.num_slots(), dspark_ ? "on" : "off");
+        fprintf(stderr, "[server] Listening on http://%s:%d/v1 (model: %s, max_ctx: %d, slots: %d, kv_pages: %d/%d, dspark: %s)\n",
+                host.c_str(), port, model_id_.c_str(), engine_.max_ctx(), engine_.num_slots(),
+                engine_.allocated_pool_pages(), engine_.max_pool_pages(), dspark_ ? "on" : "off");
 
         // Launch HTTP accept thread; main thread runs the Metal 4 + RDMA continuous batching scheduler!
         std::thread accept_th([&]() {
@@ -530,6 +538,9 @@ public:
                 socklen_t clen = sizeof(cli);
                 int cfd = ::accept(sfd, (sockaddr*)&cli, &clen);
                 if (cfd < 0) continue;
+                // Override inherited 200ms accept SO_RCVTIMEO so multi-MB 1M-token POST bodies never time out!
+                timeval ctv{60, 0};
+                setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &ctv, sizeof(ctv));
                 int nodelay = 1;
                 setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
                 std::thread([this, cfd]() {
@@ -561,7 +572,7 @@ private:
 
         // Assigned by scheduler
         int slot_id = -1;
-        int slot_span = 1;
+        int reserved_pages = 1;
         bool dspark_active = false;
         uint32_t last_tok = 0;
         int generated = 0;
@@ -587,7 +598,7 @@ private:
 
     void run_scheduler_loop(std::atomic<bool>& stop_flag) {
         const int num_slots = engine_.num_slots();
-        const int sub_ctx = std::max(1, engine_.global_sub_ctx());
+        const int max_pool_pages = std::max(1, engine_.max_pool_pages());
         std::vector<std::shared_ptr<GenJob>> slot_owner((size_t)num_slots, nullptr);
         std::vector<uint64_t> slot_last_used((size_t)num_slots, 0);
         uint32_t busy_mask = 0u;
@@ -595,9 +606,8 @@ private:
 
         auto release_slot = [&](int s) {
             if (s >= 0 && s < num_slots && slot_owner[s]) {
-                int sp = std::max(1, slot_owner[s]->slot_span);
-                uint32_t bits = (sp >= 32) ? 0xFFFFFFFFu : (((1u << sp) - 1u) << s);
-                busy_mask &= ~bits;
+                busy_mask &= ~(1u << s);
+                slot_last_used[s] = ++tick;
                 slot_owner[s].reset();
             }
         };
@@ -608,22 +618,30 @@ private:
             return c;
         };
 
-        auto calc_span = [&](const GenJob& j) -> int {
-            if (num_slots <= 1) return 1;
-            int need = (int)j.prompt_ids.size() + std::min(std::max(1, j.max_tokens), 4096);
-            if (need > engine_.max_ctx()) need = engine_.max_ctx();
-            int sp = std::max(1, (need + sub_ctx - 1) / sub_ctx);
-            return std::min(sp, num_slots);
+        auto count_active_reserved_pages = [&]() -> int {
+            int total = 0;
+            for (int s = 0; s < num_slots; ++s) {
+                if (slot_owner[s]) {
+                    total += std::max(engine_.slot_page_count(s), slot_owner[s]->reserved_pages);
+                }
+            }
+            return total;
         };
 
-        auto pick_free_span = [&](const std::vector<uint32_t>& prompt, int span, bool prefer_slot0) -> int {
-            uint32_t span_bits = (span >= 32) ? 0xFFFFFFFFu : ((1u << span) - 1u);
-            if (prefer_slot0 && (busy_mask & span_bits) == 0u) return 0;
+        auto calc_reserve_pages = [&](const GenJob& j) -> int {
+            int p_prompt = engine_.pages_for_tokens((int)j.prompt_ids.size());
+            int p_with_gen = engine_.pages_for_tokens(
+                std::min(engine_.max_ctx(), (int)j.prompt_ids.size() + std::min(j.max_tokens, 4096)));
+            return std::min(max_pool_pages, std::max(1, std::max(p_prompt, p_with_gen)));
+        };
+
+        auto pick_free_slot = [&](const std::vector<uint32_t>& prompt, bool prefer_slot0) -> int {
+            if (prefer_slot0 && (busy_mask & 1u) == 0u) return 0;
             int best_slot = -1;
             int best_match = -1;
             uint64_t oldest = UINT64_MAX;
-            for (int s = 0; s + span <= num_slots; ++s) {
-                if ((busy_mask & (span_bits << s)) != 0u) continue;
+            for (int s = 0; s < num_slots; ++s) {
+                if ((busy_mask & (1u << s)) != 0u) continue;
                 int m = engine_.compute_prefix_match_slot(s, prompt);
                 if (m > best_match || (m == best_match && slot_last_used[s] < oldest)) {
                     best_match = m;
@@ -632,6 +650,94 @@ private:
                 }
             }
             return best_slot;
+        };
+
+        // Evict LRU idle slots until free_pool_pages() >= need_extra_pages; returns mask for Rank 1 sync.
+        auto evict_idle_for_pages = [&](int need_extra_pages, uint32_t protected_mask) -> uint32_t {
+            uint32_t evict_mask = 0u;
+            while (engine_.free_pool_pages() < need_extra_pages) {
+                int victim = -1;
+                uint64_t oldest = UINT64_MAX;
+                for (int k = 0; k < num_slots; ++k) {
+                    if ((busy_mask | protected_mask) & (1u << k)) continue;
+                    if (engine_.slot_page_count(k) <= 0) continue;
+                    if (slot_last_used[k] < oldest) {
+                        oldest = slot_last_used[k];
+                        victim = k;
+                    }
+                }
+                if (victim < 0) break;
+                engine_.release_slot_pages(victim);
+                if (victim == 0 && dspark_) dspark_->reset_cache();
+                evict_mask |= (1u << victim);
+            }
+            return evict_mask;
+        };
+
+        auto run_singleton_prefill = [&](const std::shared_ptr<GenJob>& job, bool allow_dspark) {
+            if (job->cancelled.load(std::memory_order_acquire)) {
+                release_slot(job->slot_id);
+                job->push_tokens(nullptr, 0, true);
+                return;
+            }
+            const int sid = job->slot_id;
+            const int need_p = engine_.pages_for_tokens((int)job->prompt_ids.size());
+            const int cur_p = engine_.slot_page_count(sid);
+            const int deficit = std::max(0, need_p - cur_p);
+            const uint32_t evict_mask = (deficit > 0) ? evict_idle_for_pages(deficit, busy_mask) : 0u;
+
+            bool use_dspark = (allow_dspark && dspark_ != nullptr && sid == 0);
+            int cached = 0;
+            uint32_t first_tok = 0;
+
+            if (use_dspark) {
+                if (engine_.world_size() > 1) {
+                    ClusterCommand cmd{};
+                    cmd.op = 3;
+                    cmd.count = 1;
+                    cmd.evict_mask = evict_mask;
+                    cmd.slot_ids[0] = 0;
+                    cmd.prompt_len = (uint32_t)job->prompt_ids.size();
+                    cmd.temperature[0] = job->sp.temperature;
+                    cmd.top_p[0] = job->sp.top_p;
+                    cmd.top_k[0] = job->sp.top_k;
+                    cmd.seed[0] = job->sp.seed;
+                    rdma_ctrl_broadcast(engine_.rdma(), &cmd, sizeof(cmd));
+                    rdma_ctrl_broadcast(engine_.rdma(), job->prompt_ids.data(),
+                                        job->prompt_ids.size() * sizeof(uint32_t));
+                }
+                engine_.seed_rng(job->sp.seed);
+                dspark_->seed_rng(job->sp.seed);
+                first_tok = dspark_->prefill_and_sample(job->prompt_ids, job->sp, &cached);
+                job->dspark_active = true;
+            } else {
+                if (sid == 0 && dspark_) dspark_->reset_cache();
+                if (engine_.world_size() > 1) {
+                    ClusterCommand cmd{};
+                    cmd.op = 1;
+                    cmd.count = 1;
+                    cmd.evict_mask = evict_mask;
+                    cmd.slot_ids[0] = (uint32_t)sid;
+                    cmd.prompt_len = (uint32_t)job->prompt_ids.size();
+                    cmd.temperature[0] = job->sp.temperature;
+                    cmd.top_p[0] = job->sp.top_p;
+                    cmd.top_k[0] = job->sp.top_k;
+                    cmd.seed[0] = job->sp.seed;
+                    rdma_ctrl_broadcast(engine_.rdma(), &cmd, sizeof(cmd));
+                    rdma_ctrl_broadcast(engine_.rdma(), job->prompt_ids.data(),
+                                        job->prompt_ids.size() * sizeof(uint32_t));
+                }
+                first_tok = engine_.prefill_slot_and_sample(sid, job->prompt_ids, job->sp,
+                                                            &job->rng, &cached);
+                job->dspark_active = false;
+            }
+
+            job->cached_tokens = cached;
+            job->last_tok = first_tok;
+            job->generated = 1;
+            bool done = tok_.is_eos(first_tok) || job->generated >= job->max_tokens;
+            job->push_tokens(&first_tok, 1, done);
+            if (done) release_slot(sid);
         };
 
         while (!stop_flag.load()) {
@@ -643,7 +749,7 @@ private:
                 }
             }
 
-            // 2. Pull pending jobs into free contiguous elastic spans
+            // 2. Pull pending jobs into free slots respecting global paged KV pool budget
             std::vector<std::shared_ptr<GenJob>> newly_admitted;
             {
                 std::unique_lock<std::mutex> lk(sched_mu_);
@@ -662,9 +768,10 @@ private:
                 }
                 while (!pending_jobs_.empty()) {
                     auto& front_job = pending_jobs_.front();
-                    int span = calc_span(*front_job);
+                    int res_p = calc_reserve_pages(*front_job);
+                    if (count_active() > 0 && count_active_reserved_pages() + res_p > max_pool_pages) break;
                     bool prefer0 = (count_active() == 0 && pending_jobs_.size() == 1 && dspark_ != nullptr);
-                    int s = pick_free_span(front_job->prompt_ids, span, prefer0);
+                    int s = pick_free_slot(front_job->prompt_ids, prefer0);
                     if (s < 0) break;
                     auto job = std::move(pending_jobs_.front());
                     pending_jobs_.pop_front();
@@ -673,13 +780,11 @@ private:
                         continue;
                     }
                     job->slot_id = s;
-                    job->slot_span = span;
+                    job->reserved_pages = res_p;
                     job->rng.seed(job->sp.seed);
                     slot_owner[s] = job;
-                    uint32_t bits = (span >= 32) ? 0xFFFFFFFFu : (((1u << span) - 1u) << s);
-                    busy_mask |= bits;
+                    busy_mask |= (1u << s);
                     slot_last_used[s] = ++tick;
-                    for (int k = 1; k < span; ++k) engine_.reset_cache(s + k);
                     newly_admitted.push_back(job);
                 }
             }
@@ -687,7 +792,10 @@ private:
             int n_active = count_active();
             if (n_active == 0) continue;
 
-            // 3. Prefill all newly admitted jobs (Move 37 PREFILL_BATCH for >= 2 concurrent short prompts!)
+            // 3. Prefill newly admitted jobs:
+            //    Phase 3a: run any slot shrinking its stale pages first (guarantees freed pages before growth!)
+            //    Phase 3b: Move 37 PREFILL_BATCH for >= 2 concurrent short prompts, then remaining singletons!
+            std::vector<std::shared_ptr<GenJob>> shrink_first;
             std::vector<std::shared_ptr<GenJob>> batchable;
             std::vector<std::shared_ptr<GenJob>> singletons;
             int batch_rem_sum = 0;
@@ -695,6 +803,12 @@ private:
                 if (job->cancelled.load(std::memory_order_acquire)) {
                     release_slot(job->slot_id);
                     job->push_tokens(nullptr, 0, true);
+                    continue;
+                }
+                int cur_p = engine_.slot_page_count(job->slot_id);
+                int need_p = engine_.pages_for_tokens((int)job->prompt_ids.size());
+                if (cur_p > need_p) {
+                    shrink_first.push_back(job);
                     continue;
                 }
                 int m = engine_.compute_prefix_match_slot(job->slot_id, job->prompt_ids);
@@ -712,6 +826,12 @@ private:
                 batchable.clear();
             }
 
+            // Phase 3a: Shrinking slots release stale pages on both Rank 0 & Rank 1 first!
+            for (auto& job : shrink_first) {
+                run_singleton_prefill(job, n_active == 1);
+            }
+
+            // Phase 3b: Batched short-prompt prefill
             if (batchable.size() >= 2) {
                 std::sort(batchable.begin(), batchable.end(), [](const auto& a, const auto& b) {
                     return a->slot_id < b->slot_id;
@@ -725,9 +845,18 @@ private:
                 std::vector<uint32_t> packed_prompts;
                 packed_prompts.reserve(1024);
 
+                int net_deficit = 0;
+                for (int i = 0; i < N; ++i) {
+                    int need_p = engine_.pages_for_tokens((int)batchable[i]->prompt_ids.size());
+                    int cur_p = engine_.slot_page_count(batchable[i]->slot_id);
+                    net_deficit += (need_p - cur_p);
+                }
+                uint32_t evict_mask = (net_deficit > 0) ? evict_idle_for_pages(net_deficit, busy_mask) : 0u;
+
                 ClusterCommand cmd{};
                 cmd.op = 5;
                 cmd.count = (uint32_t)N;
+                cmd.evict_mask = evict_mask;
                 for (int i = 0; i < N; ++i) {
                     auto& j = batchable[i];
                     if (j->slot_id == 0 && dspark_) dspark_->reset_cache();
@@ -736,7 +865,6 @@ private:
                     params[i] = j->sp;
                     rngs[i] = &j->rng;
                     cmd.slot_ids[i] = (uint32_t)j->slot_id;
-                    cmd.slot_span[i] = (uint32_t)j->slot_span;
                     cmd.prompt_lens[i] = (uint32_t)j->prompt_ids.size();
                     cmd.temperature[i] = j->sp.temperature;
                     cmd.top_p[i] = j->sp.top_p;
@@ -766,71 +894,18 @@ private:
             }
 
             for (auto& job : singletons) {
-                if (job->cancelled.load(std::memory_order_acquire)) {
-                    release_slot(job->slot_id);
-                    job->push_tokens(nullptr, 0, true);
-                    continue;
-                }
-                bool use_dspark = (dspark_ != nullptr && n_active == 1 && job->slot_id == 0);
-                int cached = 0;
-                uint32_t first_tok = 0;
-
-                if (use_dspark) {
-                    if (engine_.world_size() > 1) {
-                        ClusterCommand cmd{};
-                        cmd.op = 3;
-                        cmd.count = 1;
-                        cmd.slot_ids[0] = 0;
-                        cmd.slot_span[0] = (uint32_t)job->slot_span;
-                        cmd.prompt_len = (uint32_t)job->prompt_ids.size();
-                        cmd.temperature[0] = job->sp.temperature;
-                        cmd.top_p[0] = job->sp.top_p;
-                        cmd.top_k[0] = job->sp.top_k;
-                        cmd.seed[0] = job->sp.seed;
-                        rdma_ctrl_broadcast(engine_.rdma(), &cmd, sizeof(cmd));
-                        rdma_ctrl_broadcast(engine_.rdma(), job->prompt_ids.data(),
-                                            job->prompt_ids.size() * sizeof(uint32_t));
-                    }
-                    engine_.seed_rng(job->sp.seed);
-                    dspark_->seed_rng(job->sp.seed);
-                    first_tok = dspark_->prefill_and_sample(job->prompt_ids, job->sp, &cached);
-                    job->dspark_active = true;
-                } else {
-                    if (job->slot_id == 0 && dspark_) dspark_->reset_cache();
-                    if (engine_.world_size() > 1) {
-                        ClusterCommand cmd{};
-                        cmd.op = 1;
-                        cmd.count = 1;
-                        cmd.slot_ids[0] = (uint32_t)job->slot_id;
-                        cmd.slot_span[0] = (uint32_t)job->slot_span;
-                        cmd.prompt_len = (uint32_t)job->prompt_ids.size();
-                        cmd.temperature[0] = job->sp.temperature;
-                        cmd.top_p[0] = job->sp.top_p;
-                        cmd.top_k[0] = job->sp.top_k;
-                        cmd.seed[0] = job->sp.seed;
-                        rdma_ctrl_broadcast(engine_.rdma(), &cmd, sizeof(cmd));
-                        rdma_ctrl_broadcast(engine_.rdma(), job->prompt_ids.data(),
-                                            job->prompt_ids.size() * sizeof(uint32_t));
-                    }
-                    first_tok = engine_.prefill_slot_and_sample(job->slot_id, job->prompt_ids, job->sp,
-                                                                &job->rng, &cached);
-                    job->dspark_active = false;
-                }
-
-                job->cached_tokens = cached;
-                job->last_tok = first_tok;
-                job->generated = 1;
-                bool done = tok_.is_eos(first_tok) || job->generated >= job->max_tokens;
-                job->push_tokens(&first_tok, 1, done);
-                if (done) {
-                    release_slot(job->slot_id);
-                }
+                run_singleton_prefill(job, n_active == 1);
             }
 
             // Re-check if any new requests arrived while prefilling before starting decode step!
             {
                 std::lock_guard<std::mutex> lk(sched_mu_);
-                if (!pending_jobs_.empty() && count_active() < num_slots) continue;
+                if (!pending_jobs_.empty() && count_active() < num_slots) {
+                    int next_res = calc_reserve_pages(*pending_jobs_.front());
+                    if (count_active() == 0 || count_active_reserved_pages() + next_res <= max_pool_pages) {
+                        continue;
+                    }
+                }
             }
 
             n_active = count_active();
@@ -840,10 +915,17 @@ private:
             if (n_active == 1 && slot_owner[0] && slot_owner[0]->dspark_active && dspark_) {
                 auto& job = slot_owner[0];
                 int rem = job->max_tokens - job->generated;
+                int cur_len = (int)engine_.cached_tokens(0).size();
+                int max_end = std::min(engine_.max_ctx(), cur_len + 24);
+                int need_p = engine_.pages_for_tokens(max_end);
+                int extra = std::max(0, need_p - engine_.slot_page_count(0));
+                uint32_t evict_mask = (extra > 0) ? evict_idle_for_pages(extra, busy_mask) : 0u;
+
                 if (engine_.world_size() > 1) {
                     ClusterCommand cmd{};
                     cmd.op = 4;
                     cmd.count = 1;
+                    cmd.evict_mask = evict_mask;
                     cmd.slot_ids[0] = 0;
                     cmd.tok_ids[0] = job->last_tok;
                     cmd.max_tokens = (uint32_t)rem;
@@ -870,30 +952,61 @@ private:
                 if (done) release_slot(0);
             } else {
                 // Multi-slot lockstep continuous batching (c1 non-DSpark or c2..c16!)
+                int extra_per_slot[16] = {0};
+                int total_extra = 0;
+                for (int s = 0; s < num_slots; ++s) {
+                    if (!slot_owner[s]) continue;
+                    int next_len = (int)engine_.cached_tokens(s).size() + 1;
+                    int need_p = engine_.pages_for_tokens(next_len);
+                    extra_per_slot[s] = std::max(0, need_p - engine_.slot_page_count(s));
+                    total_extra += extra_per_slot[s];
+                }
+                uint32_t evict_mask = (total_extra > 0) ? evict_idle_for_pages(total_extra, busy_mask) : 0u;
+                int free_avail = engine_.free_pool_pages();
+
                 uint32_t sids[16];
                 uint32_t tids[16];
                 SampleParams params[16];
                 std::mt19937_64* rngs[16];
                 std::shared_ptr<GenJob> jobs[16];
                 int B = 0;
-                for (int s = 0; s < num_slots && B < 16; ++s) {
-                    if (!slot_owner[s]) continue;
-                    auto& j = slot_owner[s];
-                    // If slot 0 transitioned from DSpark into multi-slot batching, mark dspark_active=false
-                    if (s == 0 && j->dspark_active) j->dspark_active = false;
-                    sids[B] = (uint32_t)s;
-                    tids[B] = j->last_tok;
-                    params[B] = j->sp;
-                    rngs[B] = &j->rng;
-                    jobs[B] = j;
-                    ++B;
+                int extra_used = 0;
+                // First include slots that need 0 extra pages, then growing slots that fit in free_avail
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (int s = 0; s < num_slots && B < 16; ++s) {
+                        if (!slot_owner[s]) continue;
+                        if ((pass == 0 && extra_per_slot[s] > 0) || (pass == 1 && extra_per_slot[s] == 0)) continue;
+                        if (extra_used + extra_per_slot[s] > free_avail) continue;
+                        extra_used += extra_per_slot[s];
+                        auto& j = slot_owner[s];
+                        if (s == 0 && j->dspark_active) j->dspark_active = false;
+                        sids[B] = (uint32_t)s;
+                        tids[B] = j->last_tok;
+                        params[B] = j->sp;
+                        rngs[B] = &j->rng;
+                        jobs[B] = j;
+                        ++B;
+                    }
                 }
-                if (B == 0) continue;
+                if (B == 0) {
+                    // All active slots simultaneously hit a page boundary with 0 free pages:
+                    // finish one active slot gracefully so remaining slots reclaim its pages on next tick.
+                    for (int s = num_slots - 1; s >= 0; --s) {
+                        if (slot_owner[s]) {
+                            fprintf(stderr, "[server] Global KV pool saturated during concurrent decode; ending slot %d cleanly\n", s);
+                            slot_owner[s]->push_tokens(nullptr, 0, true);
+                            release_slot(s);
+                            break;
+                        }
+                    }
+                    continue;
+                }
 
                 if (engine_.world_size() > 1) {
                     ClusterCommand cmd{};
                     cmd.op = 2;
                     cmd.count = (uint32_t)B;
+                    cmd.evict_mask = evict_mask;
                     for (int i = 0; i < B; ++i) {
                         cmd.slot_ids[i] = sids[i];
                         cmd.tok_ids[i] = tids[i];
@@ -932,29 +1045,50 @@ private:
     }
 
     void handle_client(int cfd) {
+        static constexpr size_t MAX_HTTP_BODY = 128ull * 1024ull * 1024ull; // 128 MiB cap (covers 1M+ token prompts!)
         std::string raw;
-        raw.reserve(8192);
-        char buf[4096];
+        raw.reserve(16384);
+        std::vector<char> buf(65536);
         size_t hdr_end = std::string::npos;
         size_t content_len = 0;
 
         while (true) {
-            ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            raw.append(buf, (size_t)n);
+            ssize_t n = ::recv(cfd, buf.data(), buf.size(), 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (n == 0) break;
+            raw.append(buf.data(), (size_t)n);
             if (hdr_end == std::string::npos) {
                 hdr_end = raw.find("\r\n\r\n");
                 if (hdr_end != std::string::npos) {
-                    size_t cl = raw.find("Content-Length:");
-                    if (cl == std::string::npos) cl = raw.find("content-length:");
-                    if (cl != std::string::npos && cl < hdr_end) {
-                        content_len = (size_t)std::strtoull(raw.c_str() + cl + 15, nullptr, 10);
+                    // Case-insensitive search for Content-Length within HTTP headers
+                    size_t pos = 0;
+                    while (pos < hdr_end) {
+                        size_t eol = raw.find("\r\n", pos);
+                        if (eol == std::string::npos || eol > hdr_end) eol = hdr_end;
+                        if (eol - pos >= 15 && ::strncasecmp(raw.c_str() + pos, "Content-Length:", 15) == 0) {
+                            content_len = (size_t)std::strtoull(raw.c_str() + pos + 15, nullptr, 10);
+                            break;
+                        }
+                        pos = eol + 2;
                     }
+                    if (content_len > MAX_HTTP_BODY) {
+                        http_util::send_json_response(cfd, 413, "Payload Too Large",
+                                                      "{\"error\":{\"message\":\"Request body exceeds 128 MiB limit\"}}");
+                        return;
+                    }
+                    raw.reserve(hdr_end + 4 + content_len);
+                } else if (raw.size() > 256u * 1024u) {
+                    http_util::send_json_response(cfd, 431, "Request Header Fields Too Large",
+                                                  "{\"error\":{\"message\":\"HTTP headers exceed 256 KiB\"}}");
+                    return;
                 }
             }
             if (hdr_end != std::string::npos && raw.size() >= hdr_end + 4 + content_len) break;
         }
-        if (hdr_end == std::string::npos) return;
+        if (hdr_end == std::string::npos || raw.size() < hdr_end + 4 + content_len) return;
 
         std::string req_line = raw.substr(0, raw.find("\r\n"));
         std::string method, path;
@@ -982,27 +1116,35 @@ private:
         }
 
         if (path == "/health") {
-            char hbuf[512];
+            char hbuf[1024];
             if (dspark_) {
                 const auto& st = dspark_->stats();
                 double cyc = std::max(1.0, (double)st.cycles);
                 snprintf(hbuf, sizeof(hbuf),
                          "{\"status\":\"ok\",\"model\":\"%s\",\"world_size\":%d,\"slots\":%d,\"ep_rep\":%d,"
+                         "\"max_ctx\":%d,\"kv_page_tokens\":%d,\"kv_pages_allocated\":%d,"
+                         "\"kv_pages_used\":%d,\"kv_pages_max\":%d,"
                          "\"dspark\":{\"enabled\":true,\"spec_k\":%d,\"spec_conf\":%.2f,"
                          "\"spec_tree\":%d,\"tree_branch_wins\":%llu,"
                          "\"cycles\":%llu,\"mean_accept_len\":%.2f,\"accept_rate\":%.1f,"
                          "\"draft_ms\":%.2f,\"inject_ms\":%.2f,\"verify_ms\":%.2f}}",
                          http_util::json_escape(model_id_).c_str(), engine_.world_size(),
                          engine_.num_slots(), engine_.weights().ep_rep,
+                         engine_.max_ctx(), engine_.global_page_tokens(),
+                         engine_.allocated_pool_pages(), engine_.used_pool_pages(), engine_.max_pool_pages(),
                          dspark_->spec_k(), dspark_->conf_thresh(),
                          dspark_->spec_tree_budget(), (unsigned long long)st.tree_branch_wins,
                          (unsigned long long)st.cycles, st.mean_accept_len(), st.accept_rate(),
                          st.draft_ms / cyc, st.inject_ms / cyc, st.verify_ms / cyc);
             } else {
                 snprintf(hbuf, sizeof(hbuf),
-                         "{\"status\":\"ok\",\"model\":\"%s\",\"world_size\":%d,\"slots\":%d,\"ep_rep\":%d,\"dspark\":{\"enabled\":false}}",
+                         "{\"status\":\"ok\",\"model\":\"%s\",\"world_size\":%d,\"slots\":%d,\"ep_rep\":%d,"
+                         "\"max_ctx\":%d,\"kv_page_tokens\":%d,\"kv_pages_allocated\":%d,"
+                         "\"kv_pages_used\":%d,\"kv_pages_max\":%d,\"dspark\":{\"enabled\":false}}",
                          http_util::json_escape(model_id_).c_str(), engine_.world_size(),
-                         engine_.num_slots(), engine_.weights().ep_rep);
+                         engine_.num_slots(), engine_.weights().ep_rep,
+                         engine_.max_ctx(), engine_.global_page_tokens(),
+                         engine_.allocated_pool_pages(), engine_.used_pool_pages(), engine_.max_pool_pages());
             }
             http_util::send_json_response(cfd, 200, "OK", hbuf);
             return;
@@ -1012,7 +1154,8 @@ private:
             long now = (long)std::time(nullptr);
             std::string resp = "{\"object\":\"list\",\"data\":[{\"id\":\"" + http_util::json_escape(model_id_) +
                                "\",\"object\":\"model\",\"created\":" + std::to_string(now) +
-                               ",\"owned_by\":\"Amazon-FMR\"}]}";
+                               ",\"owned_by\":\"Amazon-FMR\",\"max_model_len\":" +
+                               std::to_string(engine_.max_ctx()) + "}]}";
             http_util::send_json_response(cfd, 200, "OK", resp);
             return;
         }
@@ -1041,6 +1184,16 @@ private:
                 http_util::send_json_response(cfd, 400, "Bad Request", "{\"error\":{\"message\":\"Empty prompt\"}}");
                 return;
             }
+            if (prompt_ids.size() >= (size_t)engine_.max_ctx()) {
+                char ebuf[256];
+                snprintf(ebuf, sizeof(ebuf),
+                         "{\"error\":{\"message\":\"Prompt length (%zu tokens) exceeds max_ctx (%d tokens)\"}}",
+                         prompt_ids.size(), engine_.max_ctx());
+                http_util::send_json_response(cfd, 400, "Bad Request", ebuf);
+                return;
+            }
+            int max_allowed_gen = std::max(1, engine_.max_ctx() - (int)prompt_ids.size());
+            req.max_tokens = std::min(std::max(1, req.max_tokens), max_allowed_gen);
 
             uint64_t req_id = ++req_counter_;
             uint64_t seed = (uint64_t)std::time(nullptr) ^ (req_id * 0x9e3779b97f4a7c15ull);
@@ -1049,7 +1202,7 @@ private:
             job->id = req_id;
             job->prompt_ids = std::move(prompt_ids);
             job->sp = SampleParams{req.temperature, req.top_p, req.top_k, seed};
-            job->max_tokens = std::max(1, req.max_tokens);
+            job->max_tokens = req.max_tokens;
 
             size_t prompt_tok_cnt = job->prompt_ids.size();
 
@@ -1080,6 +1233,21 @@ private:
             job->out_tokens.pop_front();
         }
         return !dst.empty();
+    }
+
+    // Timed variant for SSE streams: 1 = tokens popped, 0 = finished & drained, -1 = timeout (emit keepalive).
+    static int pop_tokens_timed(const std::shared_ptr<GenJob>& job, std::vector<uint32_t>& dst, int timeout_ms) {
+        dst.clear();
+        std::unique_lock<std::mutex> lk(job->mu);
+        bool ready = job->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&]() {
+            return !job->out_tokens.empty() || job->finished;
+        });
+        if (!ready) return -1;
+        while (!job->out_tokens.empty()) {
+            dst.push_back(job->out_tokens.front());
+            job->out_tokens.pop_front();
+        }
+        return dst.empty() ? 0 : 1;
     }
 
     void serve_openai_response(int cfd, const http_util::ChatRequest& req,
@@ -1133,7 +1301,16 @@ private:
             };
 
             std::vector<uint32_t> batch;
-            while (pop_tokens_blocking(job, batch)) {
+            while (true) {
+                int pop_rc = pop_tokens_timed(job, batch, 15000);
+                if (pop_rc == 0) break;
+                if (pop_rc < 0) {
+                    if (!http_util::send_str(cfd, ": keepalive\n\n")) {
+                        job->cancelled.store(true, std::memory_order_release);
+                        return;
+                    }
+                    continue;
+                }
                 for (uint32_t t : batch) {
                     ++comp_tokens;
                     if (tok_.is_eos(t)) {
@@ -1299,7 +1476,16 @@ private:
             };
 
             std::vector<uint32_t> batch;
-            while (pop_tokens_blocking(job, batch)) {
+            while (true) {
+                int pop_rc = pop_tokens_timed(job, batch, 15000);
+                if (pop_rc == 0) break;
+                if (pop_rc < 0) {
+                    if (!http_util::send_str(cfd, ": keepalive\n\n")) {
+                        job->cancelled.store(true, std::memory_order_release);
+                        return;
+                    }
+                    continue;
+                }
                 for (uint32_t t : batch) {
                     ++comp_tokens;
                     if (tok_.is_eos(t)) {

@@ -992,10 +992,8 @@ kernel void qk_norm_rope_kv_write_slots_r3(
 
     uint pos = p.slot_pos[b];
     if (p.is_local != 0u) {
-        float freq0 = 1.0f / metal::precise::pow(p.rope_theta, (float)i0 * (1.0f / 128.0f));
-        float freq1 = 1.0f / metal::precise::pow(p.rope_theta, (float)i1 * (1.0f / 128.0f));
-        float ang0 = (float)pos * freq0;
-        float ang1 = (float)pos * freq1;
+        float ang0 = rope_angle_d128(pos, lane, p.rope_theta);
+        float ang1 = rope_angle_d128(pos, lane + 32u, p.rope_theta);
         float c0 = metal::precise::cos(ang0), s0 = metal::precise::sin(ang0);
         float c1 = metal::precise::cos(ang1), s1 = metal::precise::sin(ang1);
         float ra0 = a0 * c0 - a1 * s0;
@@ -1260,9 +1258,8 @@ kernel void qk_norm_rope_kv_write_varlen_r3(
 
     uint pos = r_pos[b];
     if (p.is_local != 0u) {
-        float freq0 = 1.0f / metal::precise::pow(p.rope_theta, (float)i0 * (1.0f / 128.0f));
-        float freq1 = 1.0f / metal::precise::pow(p.rope_theta, (float)i1 * (1.0f / 128.0f));
-        float ang0 = (float)pos * freq0, ang1 = (float)pos * freq1;
+        float ang0 = rope_angle_d128(pos, lane, p.rope_theta);
+        float ang1 = rope_angle_d128(pos, lane + 32u, p.rope_theta);
         float c0 = metal::precise::cos(ang0), s0 = metal::precise::sin(ang0);
         float c1 = metal::precise::cos(ang1), s1 = metal::precise::sin(ang1);
         float ra0 = a0 * c0 - a1 * s0, ra1 = a0 * s0 + a1 * c0;
@@ -1388,6 +1385,924 @@ kernel void gather_rows_bf16_r3(
     const uint64_t dst_row = (uint64_t)tgid * (uint64_t)p.H;
     for (uint i = tid * 4u; i < p.H; i += 1024u) {
         *(device bfloat4*)(dst + dst_row + i) = *(device const bfloat4*)(src + src_row + i);
+    }
+}
+
+// ============================================================================
+// 9. Lazy 16K-Paged Global KV Pool Kernels (up to 1,048,576 native BF16 tokens!)
+//    Each physical page is one 512 MiB unified MTLBuffer laid out as:
+//      [num_global_layers, 2 (K,V), HK, page_tokens, 128] BF16
+//    where page_tokens = 16,384 (power of 2, multiple of 64) in production!
+//    - Within every 16K page, each KV head's [16384, 128] BF16 slice is 100%
+//      contiguous -> Direct-KV 8-SG NAX FlashPrefill v4 runs at full speed!
+//    - Zero fragmentation across 16 concurrent slots; lazy on-demand growth
+//      from 8.0 GiB (16 warm pages = 262K) up to 32.0 GiB (64 pages = 1M)!
+// ============================================================================
+struct GlobalKvPagePtrR3 {
+    device bfloat* base;
+};
+
+struct QkNormKvPagedR3Params {
+    uint32_t B;
+    uint32_t HQ;
+    uint32_t HK;
+    uint32_t pos_offset;
+    uint32_t page_tokens;
+    uint32_t page_shift;
+    uint32_t global_layer_idx;
+    float eps;
+    uint32_t is_tree;
+    uint32_t q_hm_layout; // 0 = [B, HQ, 128]; 1 = [HQ, B, 128]
+};
+
+// Dispatch: grid = (HQ + HK, B, 1), tg = (32, 1, 1)
+kernel void qk_norm_kv_write_global_paged_r3(
+    device const bfloat* qkv               [[buffer(0)]],
+    device const float* q_norm_w           [[buffer(1)]],
+    device const float* k_norm_w           [[buffer(2)]],
+    device bfloat* q_out                   [[buffer(3)]],
+    device const GlobalKvPagePtrR3* ptab   [[buffer(4)]], // [MAX_PAGES_PER_SLOT] for active slot
+    constant QkNormKvPagedR3Params& p      [[buffer(5)]],
+    uint2 tgid                             [[threadgroup_position_in_grid]],
+    uint lane                              [[thread_index_in_simdgroup]]
+) {
+    uint h_idx = tgid.x;
+    uint b = tgid.y;
+    if (b >= p.B || h_idx >= (p.HQ + p.HK)) return;
+
+    uint qkv_stride = (p.HQ + 2u * p.HK) * 128u;
+    device const bfloat* row = qkv + (uint64_t)b * (uint64_t)qkv_stride;
+
+    uint i0 = lane * 2u;
+    uint i1 = (lane + 32u) * 2u;
+    bool is_q = (h_idx < p.HQ);
+    device const bfloat* src = is_q
+        ? (row + (uint64_t)h_idx * 128ull)
+        : (row + (uint64_t)(p.HQ + (h_idx - p.HQ)) * 128ull);
+    device const float* nw = is_q ? q_norm_w : k_norm_w;
+
+    float a0 = (float)src[i0],     a1 = (float)src[i0 + 1u];
+    float b0 = (float)src[i1],     b1 = (float)src[i1 + 1u];
+
+    float ss = a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1;
+    float inv_rms = metal::precise::rsqrt(simd_sum(ss) * (1.0f / 128.0f) + p.eps);
+
+    bfloat oa0 = (bfloat)(a0 * inv_rms * nw[i0]);
+    bfloat oa1 = (bfloat)(a1 * inv_rms * nw[i0 + 1u]);
+    bfloat ob0 = (bfloat)(b0 * inv_rms * nw[i1]);
+    bfloat ob1 = (bfloat)(b1 * inv_rms * nw[i1 + 1u]);
+
+    if (is_q) {
+        device bfloat* dst = (p.q_hm_layout != 0u)
+            ? (q_out + ((uint64_t)h_idx * (uint64_t)p.B + (uint64_t)b) * 128ull)
+            : (q_out + ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)h_idx) * 128ull);
+        dst[i0] = oa0;     dst[i0 + 1u] = oa1;
+        dst[i1] = ob0;     dst[i1 + 1u] = ob1;
+    } else {
+        uint kh = h_idx - p.HQ;
+        uint slot_pos = p.pos_offset + b;
+        uint pg = slot_pos >> p.page_shift;
+        uint off_in_pg = slot_pos & (p.page_tokens - 1u);
+        uint64_t g_layer_elems = (uint64_t)p.HK * (uint64_t)p.page_tokens * 128ull;
+        uint64_t head_tok_off = ((uint64_t)kh * (uint64_t)p.page_tokens + (uint64_t)off_in_pg) * 128ull;
+        device bfloat* pg_base = ptab[pg].base;
+        device bfloat* kdst = pg_base + (uint64_t)(2u * p.global_layer_idx) * g_layer_elems + head_tok_off;
+        device bfloat* vdst = kdst + g_layer_elems;
+
+        kdst[i0] = oa0;     kdst[i0 + 1u] = oa1;
+        kdst[i1] = ob0;     kdst[i1 + 1u] = ob1;
+
+        device const bfloat* vsrc = row + (uint64_t)(p.HQ + p.HK + kh) * 128ull;
+        vdst[i0] = vsrc[i0];       vdst[i0 + 1u] = vsrc[i0 + 1u];
+        vdst[i1] = vsrc[i1];       vdst[i1 + 1u] = vsrc[i1 + 1u];
+    }
+}
+
+struct FlashPrefillV4PagedR3Params {
+    uint32_t B;
+    uint32_t HQ;
+    uint32_t HK;
+    uint32_t pos_offset;
+    uint32_t page_tokens; // power-of-2, multiple of 64 (16384 in serve)
+    uint32_t page_shift;
+    uint32_t global_layer_idx;
+    float scale;
+};
+
+// Direct-KV 8-SG NAX FlashPrefill v4 over 16K-Paged Global KV (zero copy, nested page loop!)
+// Dispatch: grid = (HQ, ceil(B / 64), 1), tg = (256, 1, 1)
+[[max_total_threads_per_threadgroup(256)]]
+kernel void flash_prefill_gqa_d128_v4_paged_r3(
+    device bfloat* q_hm                      [[buffer(0)]], // [HQ, B, 128]
+    device const GlobalKvPagePtrR3* ptab     [[buffer(1)]], // [MAX_PAGES_PER_SLOT]
+    device bfloat* attn_out                  [[buffer(2)]], // [B, HQ * 128]
+    constant FlashPrefillV4PagedR3Params& p  [[buffer(3)]],
+    uint2 tgid                               [[threadgroup_position_in_grid]],
+    uint tid                                 [[thread_index_in_threadgroup]],
+    uint sg                                  [[simdgroup_index_in_threadgroup]],
+    uint lane                                [[thread_index_in_simdgroup]]
+) {
+    const uint h = tgid.x;
+    const uint qb0 = tgid.y * 64u;
+    if (h >= p.HQ || qb0 >= p.B) return;
+    const uint q_cnt = min(64u, p.B - qb0);
+    const uint kvh = h / (p.HQ / p.HK);
+
+    const uint q_pos_min = p.pos_offset + qb0;
+    const uint kv_span = q_pos_min + q_cnt;
+    const uint num_pages = (kv_span + p.page_tokens - 1u) >> p.page_shift;
+
+    threadgroup float  smS[64][64];
+    threadgroup bfloat* smP_base = (threadgroup bfloat*)(&smS[0][0]);
+    threadgroup float  sm_m[64];
+    threadgroup float  sm_l[64];
+    threadgroup float  sm_alpha[64];
+    threadgroup uint   sm_any_rescale;
+
+    if (tid < 64u) {
+        sm_m[tid] = -1e38f;
+        sm_l[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr float LOG2E = 1.4426950408889634f;
+    const float sc2 = p.scale * LOG2E;
+
+    device bfloat* q_base = q_hm + (uint64_t)h * (uint64_t)p.B * 128ull;
+    auto tQ = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(q_base, dextents<int32_t, 2>(128, (int32_t)p.B));
+    auto tP = tensor<threadgroup bfloat, extents<int32_t, 64, 64>, tensor_inline>(smP_base, extents<int32_t, 64, 64>());
+
+    constexpr auto descQK = matmul2d_descriptor(64, 64, 128, false, true, false);
+    matmul2d<descQK, execution_simdgroups<8>> opQK;
+    constexpr auto descPV = matmul2d_descriptor(64, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descPV, execution_simdgroups<8>> opPV;
+
+    auto mQ = tQ.slice(0, (int32_t)qb0);
+    auto tV_proto = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(ptab[0].base, dextents<int32_t, 2>(128, (int32_t)p.page_tokens));
+    auto cO = opPV.get_destination_cooperative_tensor<decltype(tP), decltype(tV_proto.slice(0, 0)), float>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO.get_capacity(); ++i) if (cO.is_valid_element(i)) cO[i] = 0.0f;
+
+    const uint64_t g_layer_elems = (uint64_t)p.HK * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t k_head_off = (uint64_t)(2u * p.global_layer_idx) * g_layer_elems
+                              + (uint64_t)kvh * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t v_head_off = k_head_off + g_layer_elems;
+
+    for (uint pg = 0u; pg < num_pages; ++pg) {
+        const uint pg_start_pos = pg << p.page_shift;
+        const uint pg_valid_rows = min(p.page_tokens, kv_span - pg_start_pos);
+        device bfloat* pg_base = ptab[pg].base;
+        device bfloat* k_base = pg_base + k_head_off;
+        device bfloat* v_base = pg_base + v_head_off;
+
+        auto tK = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(k_base, dextents<int32_t, 2>(128, (int32_t)pg_valid_rows));
+        auto tV = tensor<device bfloat, dextents<int32_t, 2>, tensor_inline>(v_base, dextents<int32_t, 2>(128, (int32_t)pg_valid_rows));
+
+        for (uint off_in_pg = 0u; off_in_pg < pg_valid_rows; off_in_pg += 64u) {
+            const uint k_base_pos = pg_start_pos + off_in_pg;
+            const uint k_cnt = min(64u, pg_valid_rows - off_in_pg);
+            const bool full_interior = (k_cnt == 64u) && (k_base_pos + 63u <= q_pos_min);
+            const bool not_first = (k_base_pos > 0u);
+
+            auto mK = tK.slice(0, (int32_t)off_in_pg);
+            auto cS = opQK.get_destination_cooperative_tensor<decltype(mQ), decltype(mK), float>();
+            opQK.run(mQ, mK, cS);
+            if (not_first) threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint16_t i = 0; i < cS.get_capacity(); ++i) {
+                if (cS.is_valid_element(i)) {
+                    auto idx = cS.get_multidimensional_index(i);
+                    smS[(uint)idx[1]][(uint)idx[0]] = cS[i] * sc2;
+                }
+            }
+            if (tid == 0u) sm_any_rescale = 0u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            bfloat rp0[8], rp1[8];
+            uint local_changed = 0u;
+            if (full_interior) {
+                #pragma clang loop unroll(full)
+                for (uint ri = 0u; ri < 8u; ++ri) {
+                    const uint rr = sg + ri * 8u;
+                    const float s0 = smS[rr][lane];
+                    const float s1 = smS[rr][lane + 32u];
+                    const float row_max = simd_max(max(s0, s1));
+                    const float m_old = sm_m[rr];
+                    const float m_new = max(m_old, row_max);
+                    const float alpha = (m_old <= -1e30f) ? 0.0f : ((m_new == m_old) ? 1.0f : exp2(m_old - m_new));
+                    if (alpha != 1.0f) local_changed = 1u;
+                    const float p0 = exp2(s0 - m_new);
+                    const float p1 = exp2(s1 - m_new);
+                    const float p_sum = simd_sum(p0 + p1);
+                    rp0[ri] = (bfloat)p0;
+                    rp1[ri] = (bfloat)p1;
+                    if (lane == 0u) {
+                        sm_alpha[rr] = alpha;
+                        sm_l[rr] = sm_l[rr] * alpha + p_sum;
+                        sm_m[rr] = m_new;
+                    }
+                }
+            } else {
+                local_changed = 1u;
+                const uint c0 = lane, c1 = lane + 32u;
+                const uint kp0 = k_base_pos + c0;
+                const uint kp1 = k_base_pos + c1;
+                #pragma clang loop unroll(full)
+                for (uint ri = 0u; ri < 8u; ++ri) {
+                    const uint rr = sg + ri * 8u;
+                    const uint qpos = p.pos_offset + qb0 + rr;
+                    const bool v0 = (rr < q_cnt) && (c0 < k_cnt) && (kp0 <= qpos);
+                    const bool v1 = (rr < q_cnt) && (c1 < k_cnt) && (kp1 <= qpos);
+                    const float s0 = v0 ? smS[rr][c0] : -1e38f;
+                    const float s1 = v1 ? smS[rr][c1] : -1e38f;
+                    const float row_max = simd_max(max(s0, s1));
+                    const float m_old = sm_m[rr];
+                    const float m_new = max(m_old, row_max);
+                    const float alpha = (m_old > -1e30f && m_new > -1e30f) ? exp2(m_old - m_new) : 0.0f;
+                    const float p0 = (v0 && m_new > -1e30f) ? exp2(s0 - m_new) : 0.0f;
+                    const float p1 = (v1 && m_new > -1e30f) ? exp2(s1 - m_new) : 0.0f;
+                    const float p_sum = simd_sum(p0 + p1);
+                    rp0[ri] = (bfloat)p0;
+                    rp1[ri] = (bfloat)p1;
+                    if (lane == 0u) {
+                        sm_alpha[rr] = alpha;
+                        sm_l[rr] = sm_l[rr] * alpha + p_sum;
+                        sm_m[rr] = m_new;
+                    }
+                }
+            }
+            if (lane == 0u && local_changed) sm_any_rescale = 1u;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            #pragma clang loop unroll(full)
+            for (uint ri = 0u; ri < 8u; ++ri) {
+                const uint rr = sg + ri * 8u;
+                smP_base[rr * 64u + lane]       = rp0[ri];
+                smP_base[rr * 64u + lane + 32u] = rp1[ri];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (not_first && sm_any_rescale != 0u) {
+                #pragma clang loop unroll(full)
+                for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+                    if (cO.is_valid_element(i)) {
+                        auto idx = cO.get_multidimensional_index(i);
+                        cO[i] *= sm_alpha[(uint)idx[1]];
+                    }
+                }
+            }
+            auto mV = tV.slice(0, (int32_t)off_in_pg);
+            opPV.run(tP, mV, cO);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cO.get_capacity(); ++i) {
+        if (cO.is_valid_element(i)) {
+            auto idx = cO.get_multidimensional_index(i);
+            const uint col = (uint)idx[0], rr = (uint)idx[1];
+            if (rr < q_cnt && col < 128u) {
+                const float inv_l = (sm_l[rr] > 0.0f) ? (1.0f / sm_l[rr]) : 0.0f;
+                attn_out[((uint64_t)(qb0 + rr) * p.HQ + h) * 128ull + col] = (bfloat)(cO[i] * inv_l);
+            }
+        }
+    }
+}
+
+struct FlashDecPagedR3Params {
+    uint32_t B;
+    uint32_t HQ;
+    uint32_t HK;
+    uint32_t pos_offset;
+    uint32_t page_tokens;
+    uint32_t page_shift;
+    uint32_t global_layer_idx;
+    uint32_t num_splits;
+    float scale;
+    uint32_t is_tree;
+    uint32_t tree_pos[16];
+    uint32_t tree_anc_mask[16];
+};
+
+// Single-slot + Tree GQA-8 Split-K FlashDecode over 16K-Paged Global KV
+// Dispatch: grid = (HK, B, num_splits), tg = (256, 1, 1)
+[[max_total_threads_per_threadgroup(256)]]
+kernel void flash_decode_d128_gqa8_splitk_paged_r3(
+    device const bfloat* Q                [[buffer(0)]],
+    device const GlobalKvPagePtrR3* ptab  [[buffer(1)]],
+    device float* partial_out             [[buffer(2)]],
+    device float* partial_ml              [[buffer(3)]],
+    constant FlashDecPagedR3Params& p     [[buffer(4)]],
+    uint3 tgid                            [[threadgroup_position_in_grid]],
+    uint sg                               [[simdgroup_index_in_threadgroup]],
+    uint lane                             [[thread_index_in_simdgroup]]
+) {
+    uint kh = tgid.x;
+    uint b  = tgid.y;
+    uint sp = tgid.z;
+    if (kh >= p.HK || b >= p.B || sp >= p.num_splits) return;
+    uint qh = kh * 8u + sg;
+
+    uint kv_end = p.pos_offset + b + 1u;
+    uint chunk = (kv_end + p.num_splits - 1u) / p.num_splits;
+    uint s_begin = sp * chunk;
+    uint s_end = min(kv_end, s_begin + chunk);
+
+    uint64_t ml_idx = (((uint64_t)b * p.HQ + qh) * p.num_splits + sp) * 2ull;
+    uint64_t out_base = (((uint64_t)b * p.HQ + qh) * p.num_splits + sp) * 128ull;
+
+    if (s_begin >= s_end) {
+        if (lane == 0u) {
+            partial_ml[ml_idx] = -1e38f;
+            partial_ml[ml_idx + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    device const bfloat* qp = Q + ((uint64_t)b * p.HQ + qh) * 128ull;
+    float4 qv = float4(*(device const bfloat4*)(qp + lane * 4u));
+
+    float m = -1e38f;
+    float l = 0.0f;
+    float4 acc = float4(0.0f);
+
+    const uint64_t g_layer_elems = (uint64_t)p.HK * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t k_head_off = (uint64_t)(2u * p.global_layer_idx) * g_layer_elems
+                              + (uint64_t)kh * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t v_head_off = k_head_off + g_layer_elems;
+    const uint page_mask = p.page_tokens - 1u;
+    const uint anc_mask = (p.is_tree != 0u) ? p.tree_anc_mask[b] : 0u;
+
+    threadgroup bfloat smK[8][128];
+    threadgroup bfloat smV[8][128];
+    threadgroup uint   sm_valid[8];
+
+    for (uint base = s_begin; base < s_end; base += 8u) {
+        uint pos = base + sg;
+        uint valid = 0u;
+        if (pos < s_end) {
+            valid = 1u;
+            if (p.is_tree != 0u && pos >= p.pos_offset) {
+                uint j = pos - p.pos_offset;
+                if (((anc_mask >> j) & 1u) == 0u) valid = 0u;
+            }
+        }
+        if (lane == 0u) sm_valid[sg] = valid;
+        if (valid != 0u) {
+            uint pg = pos >> p.page_shift;
+            uint off_in_pg = pos & page_mask;
+            device const bfloat* pg_base = ptab[pg].base;
+            uint64_t off = (uint64_t)off_in_pg * 128ull + lane * 4u;
+            *(threadgroup bfloat4*)(&smK[sg][lane * 4u]) = *(device const bfloat4*)(pg_base + k_head_off + off);
+            *(threadgroup bfloat4*)(&smV[sg][lane * 4u]) = *(device const bfloat4*)(pg_base + v_head_off + off);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint cnt = min(8u, s_end - base);
+        for (uint t = 0u; t < cnt; ++t) {
+            if (sm_valid[t] == 0u) continue;
+            float4 kv = float4(*(threadgroup const bfloat4*)(&smK[t][lane * 4u]));
+            float score = simd_sum(dot(qv, kv)) * p.scale;
+            float4 vv = float4(*(threadgroup const bfloat4*)(&smV[t][lane * 4u]));
+            float m_new = max(m, score);
+            float alpha = (m > -1e30f) ? metal::precise::exp(m - m_new) : 0.0f;
+            float beta = metal::precise::exp(score - m_new);
+            acc = acc * alpha + vv * beta;
+            l = l * alpha + beta;
+            m = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    *(device float4*)(partial_out + out_base + lane * 4u) = acc;
+    if (lane == 0u) {
+        partial_ml[ml_idx] = m;
+        partial_ml[ml_idx + 1u] = l;
+    }
+}
+
+// Single-slot + Tree Fallback Split-K FlashDecode over 16K-Paged Global KV (when HQ != 8 * HK)
+// Dispatch: grid = (HQ, B, num_splits), tg = (128, 1, 1)
+kernel void flash_decode_d128_splitk_paged_r3(
+    device const bfloat* Q                [[buffer(0)]],
+    device const GlobalKvPagePtrR3* ptab  [[buffer(1)]],
+    device float* partial_out             [[buffer(2)]],
+    device float* partial_ml              [[buffer(3)]],
+    constant FlashDecPagedR3Params& p     [[buffer(4)]],
+    uint3 tgid                            [[threadgroup_position_in_grid]],
+    uint sg                               [[simdgroup_index_in_threadgroup]],
+    uint lane                             [[thread_index_in_simdgroup]]
+) {
+    uint qh = tgid.x;
+    uint b  = tgid.y;
+    uint sp = tgid.z;
+    if (qh >= p.HQ || b >= p.B || sp >= p.num_splits) return;
+
+    uint kv_end = p.pos_offset + b + 1u;
+    uint chunk = (kv_end + p.num_splits - 1u) / p.num_splits;
+    uint s_begin = sp * chunk;
+    uint s_end = min(kv_end, s_begin + chunk);
+
+    uint64_t ml_idx = (((uint64_t)b * p.HQ + qh) * p.num_splits + sp) * 2ull;
+    uint64_t out_base = (((uint64_t)b * p.HQ + qh) * p.num_splits + sp) * 128ull;
+
+    if (s_begin >= s_end) {
+        if (sg == 0u && lane == 0u) {
+            partial_ml[ml_idx] = -1e38f;
+            partial_ml[ml_idx + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    uint kh = qh / (p.HQ / p.HK);
+    device const bfloat* qp = Q + ((uint64_t)b * p.HQ + qh) * 128ull;
+    float4 qv = float4(*(device const bfloat4*)(qp + lane * 4u));
+
+    float m = -1e38f;
+    float l = 0.0f;
+    float4 acc = float4(0.0f);
+
+    const uint64_t g_layer_elems = (uint64_t)p.HK * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t k_head_off = (uint64_t)(2u * p.global_layer_idx) * g_layer_elems
+                              + (uint64_t)kh * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t v_head_off = k_head_off + g_layer_elems;
+    const uint page_mask = p.page_tokens - 1u;
+    const uint anc_mask = (p.is_tree != 0u) ? p.tree_anc_mask[b] : 0u;
+
+    for (uint pos = s_begin + sg; pos < s_end; pos += 4u) {
+        if (p.is_tree != 0u && pos >= p.pos_offset) {
+            uint j = pos - p.pos_offset;
+            if (((anc_mask >> j) & 1u) == 0u) continue;
+        }
+        uint pg = pos >> p.page_shift;
+        uint off_in_pg = pos & page_mask;
+        device const bfloat* pg_base = ptab[pg].base;
+        uint64_t off = (uint64_t)off_in_pg * 128ull + lane * 4u;
+        float4 kv = float4(*(device const bfloat4*)(pg_base + k_head_off + off));
+        float score = simd_sum(dot(qv, kv)) * p.scale;
+
+        float4 vv = float4(*(device const bfloat4*)(pg_base + v_head_off + off));
+        float m_new = max(m, score);
+        float alpha = (m > -1e30f) ? metal::precise::exp(m - m_new) : 0.0f;
+        float beta = metal::precise::exp(score - m_new);
+        acc = acc * alpha + vv * beta;
+        l = l * alpha + beta;
+        m = m_new;
+    }
+
+    threadgroup float sm_m[4];
+    threadgroup float sm_l[4];
+    threadgroup float4 sm_acc[4][32];
+    if (lane == 0u) { sm_m[sg] = m; sm_l[sg] = l; }
+    sm_acc[sg][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        float gm = max(max(sm_m[0], sm_m[1]), max(sm_m[2], sm_m[3]));
+        float gl = 0.0f;
+        float4 gacc = float4(0.0f);
+        for (uint i = 0u; i < 4u; ++i) {
+            if (sm_l[i] > 0.0f) {
+                float w = metal::precise::exp(sm_m[i] - gm);
+                gl += sm_l[i] * w;
+                gacc += sm_acc[i][lane] * w;
+            }
+        }
+        *(device float4*)(partial_out + out_base + lane * 4u) = gacc;
+        if (lane == 0u) {
+            partial_ml[ml_idx] = gm;
+            partial_ml[ml_idx + 1u] = gl;
+        }
+    }
+}
+
+struct SlotAttnPagedR3Params {
+    uint32_t B;
+    uint32_t HQ;
+    uint32_t HK;
+    uint32_t page_tokens;
+    uint32_t page_shift;
+    uint32_t max_pages_per_slot;
+    uint32_t global_layer_idx;
+    uint32_t num_splits;
+    float scale;
+    float eps;
+    uint32_t pad0, pad1;
+    uint32_t slot_ids[16];
+    uint32_t slot_pos[16];
+};
+
+// Multi-Slot Continuous Batching Global NoPE QK-Norm + Paged KV Write
+// Dispatch: grid = (HQ + HK, B, 1), tg = (32, 1, 1)
+kernel void qk_norm_kv_write_slots_paged_r3(
+    device const bfloat* qkv               [[buffer(0)]],
+    device const float* q_norm_w           [[buffer(1)]],
+    device const float* k_norm_w           [[buffer(2)]],
+    device bfloat* q_out                   [[buffer(3)]],
+    device const GlobalKvPagePtrR3* ptab   [[buffer(4)]], // [num_slots * max_pages_per_slot]
+    constant SlotAttnPagedR3Params& p      [[buffer(5)]],
+    uint2 tgid                             [[threadgroup_position_in_grid]],
+    uint lane                              [[thread_index_in_simdgroup]]
+) {
+    uint h_idx = tgid.x;
+    uint b = tgid.y;
+    if (b >= p.B || h_idx >= (p.HQ + p.HK)) return;
+
+    uint qkv_stride = (p.HQ + 2u * p.HK) * 128u;
+    device const bfloat* row = qkv + (uint64_t)b * (uint64_t)qkv_stride;
+    uint i0 = lane * 2u, i1 = (lane + 32u) * 2u;
+    bool is_q = (h_idx < p.HQ);
+    device const bfloat* src = is_q
+        ? (row + (uint64_t)h_idx * 128ull)
+        : (row + (uint64_t)(p.HQ + (h_idx - p.HQ)) * 128ull);
+    device const float* nw = is_q ? q_norm_w : k_norm_w;
+
+    float a0 = (float)src[i0],     a1 = (float)src[i0 + 1u];
+    float b0 = (float)src[i1],     b1 = (float)src[i1 + 1u];
+    float ss = a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1;
+    float inv_rms = metal::precise::rsqrt(simd_sum(ss) * (1.0f / 128.0f) + p.eps);
+
+    bfloat oa0 = (bfloat)(a0 * inv_rms * nw[i0]);
+    bfloat oa1 = (bfloat)(a1 * inv_rms * nw[i0 + 1u]);
+    bfloat ob0 = (bfloat)(b0 * inv_rms * nw[i1]);
+    bfloat ob1 = (bfloat)(b1 * inv_rms * nw[i1 + 1u]);
+
+    if (is_q) {
+        device bfloat* dst = q_out + ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)h_idx) * 128ull;
+        dst[i0] = oa0; dst[i0 + 1u] = oa1;
+        dst[i1] = ob0; dst[i1 + 1u] = ob1;
+    } else {
+        uint kh = h_idx - p.HQ;
+        uint slot = p.slot_ids[b];
+        uint pos = p.slot_pos[b];
+        uint pg = pos >> p.page_shift;
+        uint off_in_pg = pos & (p.page_tokens - 1u);
+        uint64_t g_layer_elems = (uint64_t)p.HK * (uint64_t)p.page_tokens * 128ull;
+        uint64_t head_tok_off = ((uint64_t)kh * (uint64_t)p.page_tokens + (uint64_t)off_in_pg) * 128ull;
+        device bfloat* pg_base = ptab[(uint64_t)slot * p.max_pages_per_slot + pg].base;
+        device bfloat* kdst = pg_base + (uint64_t)(2u * p.global_layer_idx) * g_layer_elems + head_tok_off;
+        device bfloat* vdst = kdst + g_layer_elems;
+
+        kdst[i0] = oa0; kdst[i0 + 1u] = oa1;
+        kdst[i1] = ob0; kdst[i1 + 1u] = ob1;
+
+        device const bfloat* vsrc = row + (uint64_t)(p.HQ + p.HK + kh) * 128ull;
+        vdst[i0] = vsrc[i0]; vdst[i0 + 1u] = vsrc[i0 + 1u];
+        vdst[i1] = vsrc[i1]; vdst[i1 + 1u] = vsrc[i1 + 1u];
+    }
+}
+
+// Multi-Slot GQA-8 Split-K FlashDecode over 16K-Paged Global KV
+// Dispatch: grid = (HK, B, num_splits), tg = (256, 1, 1)
+[[max_total_threads_per_threadgroup(256)]]
+kernel void flash_decode_d128_gqa8_slots_paged_r3(
+    device const bfloat* Q                [[buffer(0)]],
+    device const GlobalKvPagePtrR3* ptab  [[buffer(1)]],
+    device float* partial_out             [[buffer(2)]],
+    device float* partial_ml              [[buffer(3)]],
+    constant SlotAttnPagedR3Params& p     [[buffer(4)]],
+    uint3 tgid                            [[threadgroup_position_in_grid]],
+    uint sg                               [[simdgroup_index_in_threadgroup]],
+    uint lane                             [[thread_index_in_simdgroup]]
+) {
+    uint kh = tgid.x;
+    uint b  = tgid.y;
+    uint sp = tgid.z;
+    if (kh >= p.HK || b >= p.B || sp >= p.num_splits) return;
+
+    uint qh = kh * 8u + sg;
+    uint kv_end = p.slot_pos[b] + 1u;
+    uint chunk = (kv_end + p.num_splits - 1u) / p.num_splits;
+    uint s_begin = sp * chunk;
+    uint s_end = min(kv_end, s_begin + chunk);
+
+    uint64_t ml_idx = (((uint64_t)b * p.HQ + qh) * p.num_splits + sp) * 2ull;
+    uint64_t out_base = (((uint64_t)b * p.HQ + qh) * p.num_splits + sp) * 128ull;
+
+    if (s_begin >= s_end) {
+        if (lane == 0u) {
+            partial_ml[ml_idx] = -1e38f;
+            partial_ml[ml_idx + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    device const bfloat* qp = Q + ((uint64_t)b * p.HQ + qh) * 128ull;
+    float4 qv = float4(*(device const bfloat4*)(qp + lane * 4u));
+
+    float m = -1e38f, l = 0.0f;
+    float4 acc = float4(0.0f);
+
+    uint slot = p.slot_ids[b];
+    device const GlobalKvPagePtrR3* slot_pt = ptab + (uint64_t)slot * p.max_pages_per_slot;
+    const uint64_t g_layer_elems = (uint64_t)p.HK * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t k_head_off = (uint64_t)(2u * p.global_layer_idx) * g_layer_elems
+                              + (uint64_t)kh * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t v_head_off = k_head_off + g_layer_elems;
+    const uint page_mask = p.page_tokens - 1u;
+
+    threadgroup bfloat smK[8][128];
+    threadgroup bfloat smV[8][128];
+
+    for (uint base = s_begin; base < s_end; base += 8u) {
+        uint pos = base + sg;
+        if (pos < s_end) {
+            uint pg = pos >> p.page_shift;
+            uint off_in_pg = pos & page_mask;
+            device const bfloat* pg_base = slot_pt[pg].base;
+            uint64_t off = (uint64_t)off_in_pg * 128ull + lane * 4u;
+            *(threadgroup bfloat4*)(&smK[sg][lane * 4u]) = *(device const bfloat4*)(pg_base + k_head_off + off);
+            *(threadgroup bfloat4*)(&smV[sg][lane * 4u]) = *(device const bfloat4*)(pg_base + v_head_off + off);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint cnt = min(8u, s_end - base);
+        for (uint t = 0u; t < cnt; ++t) {
+            float4 kv = float4(*(threadgroup const bfloat4*)(&smK[t][lane * 4u]));
+            float score = simd_sum(dot(qv, kv)) * p.scale;
+            float4 vv = float4(*(threadgroup const bfloat4*)(&smV[t][lane * 4u]));
+            float m_new = max(m, score);
+            float alpha = (m > -1e30f) ? metal::precise::exp(m - m_new) : 0.0f;
+            float beta = metal::precise::exp(score - m_new);
+            acc = acc * alpha + vv * beta;
+            l = l * alpha + beta;
+            m = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    *(device float4*)(partial_out + out_base + lane * 4u) = acc;
+    if (lane == 0u) {
+        partial_ml[ml_idx] = m;
+        partial_ml[ml_idx + 1u] = l;
+    }
+}
+
+// Multi-Slot Fallback Split-K FlashDecode over 16K-Paged Global KV (when HQ != 8 * HK)
+// Dispatch: grid = (HQ, B, num_splits), tg = (128, 1, 1)
+kernel void flash_decode_d128_slots_paged_r3(
+    device const bfloat* Q                [[buffer(0)]],
+    device const GlobalKvPagePtrR3* ptab  [[buffer(1)]],
+    device float* partial_out             [[buffer(2)]],
+    device float* partial_ml              [[buffer(3)]],
+    constant SlotAttnPagedR3Params& p     [[buffer(4)]],
+    uint3 tgid                            [[threadgroup_position_in_grid]],
+    uint sg                               [[simdgroup_index_in_threadgroup]],
+    uint lane                             [[thread_index_in_simdgroup]]
+) {
+    uint qh = tgid.x;
+    uint b  = tgid.y;
+    uint sp = tgid.z;
+    if (qh >= p.HQ || b >= p.B || sp >= p.num_splits) return;
+
+    uint kv_end = p.slot_pos[b] + 1u;
+    uint chunk = (kv_end + p.num_splits - 1u) / p.num_splits;
+    uint s_begin = sp * chunk;
+    uint s_end = min(kv_end, s_begin + chunk);
+
+    uint64_t ml_idx = (((uint64_t)b * p.HQ + qh) * p.num_splits + sp) * 2ull;
+    uint64_t out_base = (((uint64_t)b * p.HQ + qh) * p.num_splits + sp) * 128ull;
+
+    if (s_begin >= s_end) {
+        if (sg == 0u && lane == 0u) { partial_ml[ml_idx] = -1e38f; partial_ml[ml_idx + 1u] = 0.0f; }
+        return;
+    }
+
+    uint kh = qh / (p.HQ / p.HK);
+    device const bfloat* qp = Q + ((uint64_t)b * p.HQ + qh) * 128ull;
+    float4 qv = float4(*(device const bfloat4*)(qp + lane * 4u));
+    float m = -1e38f, l = 0.0f;
+    float4 acc = float4(0.0f);
+
+    uint slot = p.slot_ids[b];
+    device const GlobalKvPagePtrR3* slot_pt = ptab + (uint64_t)slot * p.max_pages_per_slot;
+    const uint64_t g_layer_elems = (uint64_t)p.HK * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t k_head_off = (uint64_t)(2u * p.global_layer_idx) * g_layer_elems
+                              + (uint64_t)kh * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t v_head_off = k_head_off + g_layer_elems;
+    const uint page_mask = p.page_tokens - 1u;
+
+    for (uint pos = s_begin + sg; pos < s_end; pos += 4u) {
+        uint pg = pos >> p.page_shift;
+        uint off_in_pg = pos & page_mask;
+        device const bfloat* pg_base = slot_pt[pg].base;
+        uint64_t off = (uint64_t)off_in_pg * 128ull + lane * 4u;
+        float4 kv = float4(*(device const bfloat4*)(pg_base + k_head_off + off));
+        float score = simd_sum(dot(qv, kv)) * p.scale;
+        float4 vv = float4(*(device const bfloat4*)(pg_base + v_head_off + off));
+        float m_new = max(m, score);
+        float alpha = (m > -1e30f) ? metal::precise::exp(m - m_new) : 0.0f;
+        float beta = metal::precise::exp(score - m_new);
+        acc = acc * alpha + vv * beta;
+        l = l * alpha + beta;
+        m = m_new;
+    }
+
+    threadgroup float sm_m[4], sm_l[4];
+    threadgroup float4 sm_acc[4][32];
+    if (lane == 0u) { sm_m[sg] = m; sm_l[sg] = l; }
+    sm_acc[sg][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float gm = max(max(sm_m[0], sm_m[1]), max(sm_m[2], sm_m[3]));
+        float gl = 0.0f; float4 gacc = float4(0.0f);
+        for (uint i = 0u; i < 4u; ++i) {
+            if (sm_l[i] > 0.0f) {
+                float w = metal::precise::exp(sm_m[i] - gm);
+                gl += sm_l[i] * w; gacc += sm_acc[i][lane] * w;
+            }
+        }
+        *(device float4*)(partial_out + out_base + lane * 4u) = gacc;
+        if (lane == 0u) { partial_ml[ml_idx] = gm; partial_ml[ml_idx + 1u] = gl; }
+    }
+}
+
+struct VarlenAttnPagedR3Params {
+    uint32_t B;
+    uint32_t HQ;
+    uint32_t HK;
+    uint32_t page_tokens;
+    uint32_t page_shift;
+    uint32_t max_pages_per_slot;
+    uint32_t global_layer_idx;
+    float scale;
+    float eps;
+    uint32_t pad0, pad1, pad2;
+};
+
+// Varlen Batched Prefill Global NoPE QK-Norm + Paged KV Write
+// Dispatch: grid = (HQ + HK, B, 1), tg = (32, 1, 1)
+kernel void qk_norm_kv_write_varlen_paged_r3(
+    device const bfloat* qkv               [[buffer(0)]],
+    device const float* q_norm_w           [[buffer(1)]],
+    device const float* k_norm_w           [[buffer(2)]],
+    device bfloat* q_out                   [[buffer(3)]],
+    device const GlobalKvPagePtrR3* ptab   [[buffer(4)]],
+    device const uint32_t* r_slot          [[buffer(5)]],
+    device const uint32_t* r_pos           [[buffer(6)]],
+    constant VarlenAttnPagedR3Params& p    [[buffer(7)]],
+    uint2 tgid                             [[threadgroup_position_in_grid]],
+    uint lane                              [[thread_index_in_simdgroup]]
+) {
+    uint h_idx = tgid.x;
+    uint b = tgid.y;
+    if (b >= p.B || h_idx >= (p.HQ + p.HK)) return;
+
+    uint qkv_stride = (p.HQ + 2u * p.HK) * 128u;
+    device const bfloat* row = qkv + (uint64_t)b * (uint64_t)qkv_stride;
+    uint i0 = lane * 2u, i1 = (lane + 32u) * 2u;
+    bool is_q = (h_idx < p.HQ);
+    device const bfloat* src = is_q
+        ? (row + (uint64_t)h_idx * 128ull)
+        : (row + (uint64_t)(p.HQ + (h_idx - p.HQ)) * 128ull);
+    device const float* nw = is_q ? q_norm_w : k_norm_w;
+
+    float a0 = (float)src[i0], a1 = (float)src[i0 + 1u];
+    float b0 = (float)src[i1], b1 = (float)src[i1 + 1u];
+    float ss = a0 * a0 + a1 * a1 + b0 * b0 + b1 * b1;
+    float inv_rms = metal::precise::rsqrt(simd_sum(ss) * (1.0f / 128.0f) + p.eps);
+
+    bfloat oa0 = (bfloat)(a0 * inv_rms * nw[i0]);
+    bfloat oa1 = (bfloat)(a1 * inv_rms * nw[i0 + 1u]);
+    bfloat ob0 = (bfloat)(b0 * inv_rms * nw[i1]);
+    bfloat ob1 = (bfloat)(b1 * inv_rms * nw[i1 + 1u]);
+
+    if (is_q) {
+        device bfloat* dst = q_out + ((uint64_t)b * (uint64_t)p.HQ + (uint64_t)h_idx) * 128ull;
+        dst[i0] = oa0; dst[i0 + 1u] = oa1;
+        dst[i1] = ob0; dst[i1 + 1u] = ob1;
+    } else {
+        uint kh = h_idx - p.HQ;
+        uint slot = r_slot[b];
+        uint pos = r_pos[b];
+        uint pg = pos >> p.page_shift;
+        uint off_in_pg = pos & (p.page_tokens - 1u);
+        uint64_t g_layer_elems = (uint64_t)p.HK * (uint64_t)p.page_tokens * 128ull;
+        uint64_t head_tok_off = ((uint64_t)kh * (uint64_t)p.page_tokens + (uint64_t)off_in_pg) * 128ull;
+        device bfloat* pg_base = ptab[(uint64_t)slot * p.max_pages_per_slot + pg].base;
+        device bfloat* kdst = pg_base + (uint64_t)(2u * p.global_layer_idx) * g_layer_elems + head_tok_off;
+        device bfloat* vdst = kdst + g_layer_elems;
+
+        kdst[i0] = oa0; kdst[i0 + 1u] = oa1;
+        kdst[i1] = ob0; kdst[i1 + 1u] = ob1;
+
+        device const bfloat* vsrc = row + (uint64_t)(p.HQ + p.HK + kh) * 128ull;
+        vdst[i0] = vsrc[i0]; vdst[i0 + 1u] = vsrc[i0 + 1u];
+        vdst[i1] = vsrc[i1]; vdst[i1 + 1u] = vsrc[i1 + 1u];
+    }
+}
+
+// Varlen Batched Prefill GQA-8 Attention over 16K-Paged Global KV
+// Dispatch: grid = (HK, B, 1), tg = (256, 1, 1)
+[[max_total_threads_per_threadgroup(256)]]
+kernel void flash_prefill_varlen_gqa8_paged_r3(
+    device const bfloat* Q                [[buffer(0)]],
+    device const GlobalKvPagePtrR3* ptab  [[buffer(1)]],
+    device bfloat* attn_out               [[buffer(2)]],
+    device const uint32_t* r_slot         [[buffer(3)]],
+    device const uint32_t* r_pos          [[buffer(4)]],
+    constant VarlenAttnPagedR3Params& p   [[buffer(5)]],
+    uint2 tgid                            [[threadgroup_position_in_grid]],
+    uint sg                               [[simdgroup_index_in_threadgroup]],
+    uint lane                             [[thread_index_in_simdgroup]]
+) {
+    uint kh = tgid.x;
+    uint b  = tgid.y;
+    if (kh >= p.HK || b >= p.B) return;
+    uint qh = kh * 8u + sg;
+
+    uint kv_end = r_pos[b] + 1u;
+    uint slot = r_slot[b];
+    device const GlobalKvPagePtrR3* slot_pt = ptab + (uint64_t)slot * p.max_pages_per_slot;
+    const uint64_t g_layer_elems = (uint64_t)p.HK * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t k_head_off = (uint64_t)(2u * p.global_layer_idx) * g_layer_elems
+                              + (uint64_t)kh * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t v_head_off = k_head_off + g_layer_elems;
+    const uint page_mask = p.page_tokens - 1u;
+
+    device const bfloat* qp = Q + ((uint64_t)b * p.HQ + qh) * 128ull;
+    float4 qv = float4(*(device const bfloat4*)(qp + lane * 4u));
+    float m = -1e38f, l = 0.0f;
+    float4 acc = float4(0.0f);
+
+    threadgroup bfloat smK[8][128];
+    threadgroup bfloat smV[8][128];
+
+    for (uint base = 0u; base < kv_end; base += 8u) {
+        uint pos = base + sg;
+        if (pos < kv_end) {
+            uint pg = pos >> p.page_shift;
+            uint off_in_pg = pos & page_mask;
+            device const bfloat* pg_base = slot_pt[pg].base;
+            uint64_t off = (uint64_t)off_in_pg * 128ull + lane * 4u;
+            *(threadgroup bfloat4*)(&smK[sg][lane * 4u]) = *(device const bfloat4*)(pg_base + k_head_off + off);
+            *(threadgroup bfloat4*)(&smV[sg][lane * 4u]) = *(device const bfloat4*)(pg_base + v_head_off + off);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        uint cnt = min(8u, kv_end - base);
+        for (uint t = 0u; t < cnt; ++t) {
+            float4 kv = float4(*(threadgroup const bfloat4*)(&smK[t][lane * 4u]));
+            float score = simd_sum(dot(qv, kv)) * p.scale;
+            float4 vv = float4(*(threadgroup const bfloat4*)(&smV[t][lane * 4u]));
+            float m_new = max(m, score);
+            float alpha = (m > -1e30f) ? metal::precise::exp(m - m_new) : 0.0f;
+            float beta = metal::precise::exp(score - m_new);
+            acc = acc * alpha + vv * beta;
+            l = l * alpha + beta;
+            m = m_new;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float4 res = (l > 0.0f) ? (acc * (1.0f / l)) : float4(0.0f);
+    device bfloat* dst = attn_out + ((uint64_t)b * p.HQ + qh) * 128ull + lane * 4u;
+    *(device bfloat4*)dst = bfloat4((bfloat)res.x, (bfloat)res.y, (bfloat)res.z, (bfloat)res.w);
+}
+
+struct KvCompactGlobalPagedR3Params {
+    uint32_t num_global_layers;
+    uint32_t HK;
+    uint32_t pos_offset;
+    uint32_t n_commit;
+    uint32_t page_tokens;
+    uint32_t page_shift;
+    uint32_t pad0, pad1;
+    uint32_t win_idx[16];
+};
+
+// In-place speculative tree winning-path compaction over 16K-Paged Global KV (slot 0)
+// Dispatch: grid = (num_global_layers, HK, 1), tg = (128, 1, 1)
+kernel void kv_compact_global_paged_r3(
+    device const GlobalKvPagePtrR3* ptab        [[buffer(0)]], // slot 0 page table
+    constant KvCompactGlobalPagedR3Params& p    [[buffer(1)]],
+    uint2 tgid                                  [[threadgroup_position_in_grid]],
+    uint tid                                    [[thread_index_in_threadgroup]]
+) {
+    uint g_idx = tgid.x;
+    uint kh = tgid.y;
+    if (g_idx >= p.num_global_layers || kh >= p.HK || tid >= 128u) return;
+
+    const uint64_t g_layer_elems = (uint64_t)p.HK * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t k_head_off = (uint64_t)(2u * g_idx) * g_layer_elems
+                              + (uint64_t)kh * (uint64_t)p.page_tokens * 128ull;
+    const uint64_t v_head_off = k_head_off + g_layer_elems;
+    const uint page_mask = p.page_tokens - 1u;
+
+    for (uint k = 0u; k < p.n_commit; ++k) {
+        uint src_b = p.win_idx[k];
+        if (src_b == k) continue;
+        uint src_pos = p.pos_offset + src_b;
+        uint dst_pos = p.pos_offset + k;
+        uint src_pg = src_pos >> p.page_shift;
+        uint dst_pg = dst_pos >> p.page_shift;
+        uint64_t src_off = (uint64_t)(src_pos & page_mask) * 128ull + tid;
+        uint64_t dst_off = (uint64_t)(dst_pos & page_mask) * 128ull + tid;
+        device const bfloat* src_base = ptab[src_pg].base;
+        device bfloat* dst_base = ptab[dst_pg].base;
+        dst_base[k_head_off + dst_off] = src_base[k_head_off + src_off];
+        dst_base[v_head_off + dst_off] = src_base[v_head_off + src_off];
     }
 }
 

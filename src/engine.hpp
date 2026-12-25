@@ -73,13 +73,13 @@ struct VarlenBatch {
 };
 
 struct EngineConfig {
-    int max_ctx = 65536;          // Max context per request (up to 131072 via elastic contiguous KV pool!)
+    int max_ctx = 1048576;        // Max context per request (up to 1,048,576 via lazy 16K-paged Global KV pool!)
     int swa_ring_cap = 2048;      // SWA ring capacity (>= 512; auto-raised for chunk+window+margin)
     int chunk_size = 2048;        // Prefill chunk size (4096 in serve -> Move 37 5-Stage Asymmetric Prefill!)
     int moe_prefill_min = 161;    // Crossover from grouped verify -> NAX BM=128 MoE prefill
     int pipe_prefill_min = 99999; // 1-pass + 4-rail RDMA reads 288GB MXFP4 experts ONCE (beats 2-pass!)
     int max_decode_batch = 24;    // Max batch size for verify / Escalating PLD (K up to 23 -> B=24!)
-    int num_slots = 1;            // Concurrent KV slots (serve defaults to 16 elastic sub-slots!)
+    int num_slots = 1;            // Concurrent KV slots (serve defaults to 16 elastic slots!)
     bool enable_prefix_cache = true;
     bool capture_aux = false;     // Capture target_layer_ids [1,16,31,46,61] for DSpark!
     bool profile = false;         // Per-stage GPU/RDMA millisecond breakdown
@@ -91,6 +91,8 @@ class ErgoEngine {
 public:
     static constexpr int NUM_AUX_LAYERS = 5;
     static constexpr int AUX_LAYER_IDS[NUM_AUX_LAYERS] = {1, 16, 31, 46, 61};
+    static constexpr int MAX_GLOBAL_PAGES_PER_SLOT = 64; // 64 * 16,384 = 1,048,576 tokens max per slot
+    static constexpr int MAX_DEC_SPLITS = 128;           // Split-K up to 128 for 256K-1M decode occupancy
 
     ErgoEngine() = default;
     ~ErgoEngine() { destroy(); }
@@ -185,6 +187,16 @@ public:
         pso_qk_rope_kv_varlen_r3_ = mk("qk_norm_rope_kv_write_varlen_r3");
         pso_flash_pf_varlen_gqa8_r3_ = mk("flash_prefill_varlen_gqa8_r3");
         pso_gather_rows_bf16_r3_ = mk("gather_rows_bf16_r3");
+        pso_qk_kv_global_paged_r3_ = mk("qk_norm_kv_write_global_paged_r3");
+        pso_flash_pf_v4_paged_r3_  = mk("flash_prefill_gqa_d128_v4_paged_r3");
+        pso_flash_dec_gqa8_sk_paged_r3_ = mk("flash_decode_d128_gqa8_splitk_paged_r3");
+        pso_flash_dec_sk_paged_r3_ = mk("flash_decode_d128_splitk_paged_r3");
+        pso_qk_kv_slots_paged_r3_  = mk("qk_norm_kv_write_slots_paged_r3");
+        pso_flash_dec_gqa8_slots_paged_r3_ = mk("flash_decode_d128_gqa8_slots_paged_r3");
+        pso_flash_dec_slots_paged_r3_ = mk("flash_decode_d128_slots_paged_r3");
+        pso_qk_kv_varlen_paged_r3_ = mk("qk_norm_kv_write_varlen_paged_r3");
+        pso_flash_pf_varlen_gqa8_paged_r3_ = mk("flash_prefill_varlen_gqa8_paged_r3");
+        pso_kv_compact_global_paged_r3_ = mk("kv_compact_global_paged_r3");
 
         if (!pso_first_touch_ || !pso_embed_first_norm_ || !pso_first_norm_ || !pso_moe_prefill_nax_ || !pso_flash_prefill_ ||
             !pso_kv_compact_ || !pso_aux_compact_ || !pso_router_balance_ ||
@@ -201,7 +213,11 @@ public:
             !pso_gemv_bf16_b1_r3_ || !pso_gemv_bf16_f32_b1_r3_ ||
             !pso_router_topk_bal_b1_r3_ || !pso_router_bal_bkt_r3_ || !pso_flash_dec_gqa8_sk_r3_ ||
             !pso_qk_rope_kv_slots_r3_ || !pso_flash_dec_gqa8_slots_r3_ || !pso_flash_dec_slots_r3_ ||
-            !pso_qk_rope_kv_varlen_r3_ || !pso_flash_pf_varlen_gqa8_r3_ || !pso_gather_rows_bf16_r3_) {
+            !pso_qk_rope_kv_varlen_r3_ || !pso_flash_pf_varlen_gqa8_r3_ || !pso_gather_rows_bf16_r3_ ||
+            !pso_qk_kv_global_paged_r3_ || !pso_flash_pf_v4_paged_r3_ ||
+            !pso_flash_dec_gqa8_sk_paged_r3_ || !pso_flash_dec_sk_paged_r3_ ||
+            !pso_qk_kv_slots_paged_r3_ || !pso_flash_dec_gqa8_slots_paged_r3_ || !pso_flash_dec_slots_paged_r3_ ||
+            !pso_qk_kv_varlen_paged_r3_ || !pso_flash_pf_varlen_gqa8_paged_r3_ || !pso_kv_compact_global_paged_r3_) {
             return false;
         }
 
@@ -225,26 +241,62 @@ public:
                 stats_.load_s,
                 ((double)weight_arena_->total_allocated_bytes() / (1024.0 * 1024.0 * 1024.0)) / std::max(stats_.load_s, 1e-3));
 
+        ecfg_.num_slots = std::max(1, std::min(16, ecfg_.num_slots));
+        if (ecfg_.max_ctx > weights_.cfg.max_position_embeddings) {
+            fprintf(stderr, "[engine] rank %d: clamping --ctx %d to model max_position_embeddings=%d\n",
+                    rank_, ecfg_.max_ctx, weights_.cfg.max_position_embeddings);
+            ecfg_.max_ctx = weights_.cfg.max_position_embeddings;
+        }
+        if (ecfg_.max_ctx < 64) ecfg_.max_ctx = 64;
+
+        for (int i = 0; i < 8; ++i) at_ring_[i] = mm_argtable_create(ctx_, 16);
+        at_idx_ = 0;
+        at_ = at_ring_[0];
+
         // Ensure SWA ring buffer never wraps inside a single 1-pass prefill chunk (+512 window + prefix margin)
         int min_swa = ecfg_.chunk_size + weights_.cfg.local_attention_window + 512;
         if (ecfg_.swa_ring_cap < min_swa) {
             ecfg_.swa_ring_cap = (min_swa + 511) & ~511;
         }
-        // Allocate KV caches + scratchpad in a tight arena (512 MiB slabs -> minimal wired slack!)
+        // Allocate local SWA KV caches + scratchpad in a tight arena (512 MiB slabs -> minimal wired slack!)
         kv_arena_ = new MetalArena(ctx_, 512ull * 1024ull * 1024ull);
         alloc_kv_and_scratch();
         kv_arena_->commit_and_first_touch(pso_first_touch_);
-        // Populate KV pointer table AFTER first_touch (which zeroes page-start u64s!)
+        // Populate local KV pointer table & zero global page table AFTER first_touch!
         {
             uint64_t* ptrs = (uint64_t*)s_kv_ptrs_.cpu_ptr;
             for (int l = 0; l < weights_.cfg.num_hidden_layers; ++l) {
                 ptrs[2 * l]     = k_caches_[l].gpu_addr;
                 ptrs[2 * l + 1] = v_caches_[l].gpu_addr;
             }
+            std::memset(s_global_page_table_.cpu_ptr, 0, s_global_page_table_.size);
+        }
+
+        // Pre-allocate warm physical Global KV pages (default: num_slots pages -> 8.00 GiB for serve,
+        // 0.50 GiB for bench); remaining pages up to 1,048,576 tokens (32.00 GiB) allocate lazily on demand!
+        {
+            int warm_pages = std::min(max_pool_pages_, ecfg_.num_slots);
+            if (const char* wp = std::getenv("ERGO_WARM_KV_PAGES")) {
+                int v = std::atoi(wp);
+                if (v >= 0) warm_pages = std::min(max_pool_pages_, v);
+            }
+            if (num_global_layers_ > 0 && warm_pages > 0) {
+                if (!alloc_new_global_pages(warm_pages)) {
+                    fprintf(stderr, "[engine] FATAL: failed to allocate %d initial Global KV pages\n", warm_pages);
+                    return false;
+                }
+            }
+            fprintf(stderr, "[engine] rank %d/%d: Global KV paged pool: page=%d tok (%.1f MiB/page), warm=%zu/%d pages (%.2f/%.2f GiB), max_ctx=%d\n",
+                    rank_, world_size_, global_page_tokens_,
+                    (double)global_page_bytes_ / (1024.0 * 1024.0),
+                    phys_pages_.size(), max_pool_pages_,
+                    (double)(phys_pages_.size() * global_page_bytes_) / (1024.0 * 1024.0 * 1024.0),
+                    (double)((size_t)max_pool_pages_ * global_page_bytes_) / (1024.0 * 1024.0 * 1024.0),
+                    ecfg_.max_ctx);
         }
 
         // Zero-copy wrap RDMA send/recv staging buffers as MTLBuffers (when world_size > 1)
-        // Slot 0 = 132 MiB (zero-copy prefill + stream Attn), Slot 1 = 12 MiB (stream MoE FP32 pair)
+        // Slot 0 = 132 MiB (zero-copy prefill + stream Attn), Slot 1 = 72 MiB (stream MoE FP32 pair + 5-stage prefill)
         if (rdma_) {
             buf_rdma_send_  = mm_buf_wrap_nocopy(ctx_, rdma_send_buf_slot(rdma_, 0), rdma_slot_bytes_idx(rdma_, 0));
             buf_rdma_recv_  = mm_buf_wrap_nocopy(ctx_, rdma_recv_buf_slot(rdma_, 0), rdma_slot_bytes_idx(rdma_, 0));
@@ -260,12 +312,8 @@ public:
         db_prefill_enabled_  = !(std::getenv("ERGO_DB_PREFILL") && std::atoi(std::getenv("ERGO_DB_PREFILL")) == 0);
         r3_seg128_enabled_   = (std::getenv("ERGO_R3_SEG128") && std::atoi(std::getenv("ERGO_R3_SEG128")) == 1);
         r3_dec_enabled_      = !(std::getenv("ERGO_R3_DEC") && std::atoi(std::getenv("ERGO_R3_DEC")) == 0);
-        ecfg_.num_slots      = std::max(1, std::min(16, ecfg_.num_slots));
         cached_tokens_slots_.assign((size_t)ecfg_.num_slots, {});
-
-        for (int i = 0; i < 8; ++i) at_ring_[i] = mm_argtable_create(ctx_, 16);
-        at_idx_ = 0;
-        at_ = at_ring_[0];
+        slot_pages_.assign((size_t)ecfg_.num_slots, {});
         return true;
     }
 
@@ -276,6 +324,13 @@ public:
             if (at_ring_[i]) { mm_argtable_destroy(at_ring_[i]); at_ring_[i] = nullptr; }
         }
         at_ = nullptr;
+        for (auto& pg : phys_pages_) {
+            if (pg.buf) { mm_buf_free(ctx_, pg.buf); pg.buf = nullptr; }
+        }
+        phys_pages_.clear();
+        free_page_ids_.clear();
+        slot_pages_.clear();
+        used_pool_pages_ = 0;
         if (buf_rdma_send_)  { mm_buf_free(ctx_, buf_rdma_send_);  buf_rdma_send_ = nullptr; }
         if (buf_rdma_recv_)  { mm_buf_free(ctx_, buf_rdma_recv_);  buf_rdma_recv_ = nullptr; }
         if (buf_rdma_send1_) { mm_buf_free(ctx_, buf_rdma_send1_); buf_rdma_send1_ = nullptr; }
@@ -307,7 +362,11 @@ public:
             &pso_gemv_bf16_b1_r3_, &pso_gemv_bf16_f32_b1_r3_,
             &pso_router_topk_bal_b1_r3_, &pso_router_bal_bkt_r3_, &pso_flash_dec_gqa8_sk_r3_,
             &pso_qk_rope_kv_slots_r3_, &pso_flash_dec_gqa8_slots_r3_, &pso_flash_dec_slots_r3_,
-            &pso_qk_rope_kv_varlen_r3_, &pso_flash_pf_varlen_gqa8_r3_, &pso_gather_rows_bf16_r3_
+            &pso_qk_rope_kv_varlen_r3_, &pso_flash_pf_varlen_gqa8_r3_, &pso_gather_rows_bf16_r3_,
+            &pso_qk_kv_global_paged_r3_, &pso_flash_pf_v4_paged_r3_,
+            &pso_flash_dec_gqa8_sk_paged_r3_, &pso_flash_dec_sk_paged_r3_,
+            &pso_qk_kv_slots_paged_r3_, &pso_flash_dec_gqa8_slots_paged_r3_, &pso_flash_dec_slots_paged_r3_,
+            &pso_qk_kv_varlen_paged_r3_, &pso_flash_pf_varlen_gqa8_paged_r3_, &pso_kv_compact_global_paged_r3_
         };
         for (auto** p : psos) { if (*p) { mm_pipeline_destroy(*p); *p = nullptr; } }
         mm_destroy(ctx_);
@@ -323,11 +382,80 @@ public:
     RdmaContext* rdma() const { return rdma_; }
     bool split_banks() const { return split_banks_; }
     int num_slots() const { return ecfg_.num_slots; }
-    int global_sub_ctx() const { return global_sub_ctx_; }
+    int global_sub_ctx() const { return global_page_tokens_; }
+    int global_page_tokens() const { return global_page_tokens_; }
     int global_pool_tokens() const { return global_pool_tokens_; }
+    int max_pool_pages() const { return max_pool_pages_; }
+    int allocated_pool_pages() const { return (int)phys_pages_.size(); }
+    int used_pool_pages() const { return used_pool_pages_; }
+    int free_pool_pages() const { return max_pool_pages_ - used_pool_pages_; }
+    int slot_page_count(int slot) const {
+        return (slot >= 0 && slot < (int)slot_pages_.size()) ? (int)slot_pages_[slot].size() : 0;
+    }
+    int pages_for_tokens(int n_tokens) const {
+        if (n_tokens <= 0 || global_page_tokens_ <= 0) return 0;
+        return (n_tokens + global_page_tokens_ - 1) / global_page_tokens_;
+    }
+
+    void release_slot_pages(int slot) {
+        if (slot < 0 || slot >= (int)cached_tokens_slots_.size()) return;
+        cached_tokens_slots_[slot].clear();
+        if (slot < (int)slot_pages_.size() && !slot_pages_[slot].empty()) {
+            uint64_t* pt = (uint64_t*)s_global_page_table_.cpu_ptr + (size_t)slot * (size_t)MAX_GLOBAL_PAGES_PER_SLOT;
+            for (size_t i = 0; i < slot_pages_[slot].size(); ++i) {
+                free_page_ids_.push_back(slot_pages_[slot][i]);
+                pt[i] = 0ull;
+            }
+            used_pool_pages_ -= (int)slot_pages_[slot].size();
+            slot_pages_[slot].clear();
+        }
+    }
+
+    void trim_slot_pages(int slot, int keep_tokens) {
+        if (slot < 0 || slot >= (int)slot_pages_.size()) return;
+        int keep_p = pages_for_tokens(keep_tokens);
+        auto& sp = slot_pages_[slot];
+        if ((int)sp.size() <= keep_p) return;
+        uint64_t* pt = (uint64_t*)s_global_page_table_.cpu_ptr + (size_t)slot * (size_t)MAX_GLOBAL_PAGES_PER_SLOT;
+        while ((int)sp.size() > keep_p) {
+            int pid = sp.back();
+            sp.pop_back();
+            pt[sp.size()] = 0ull;
+            free_page_ids_.push_back(pid);
+            used_pool_pages_--;
+        }
+    }
+
+    bool ensure_slot_pages(int slot, int need_tokens) {
+        if (num_global_layers_ <= 0 || slot < 0 || slot >= (int)slot_pages_.size()) return true;
+        int need_p = pages_for_tokens(need_tokens);
+        if (need_p > MAX_GLOBAL_PAGES_PER_SLOT) return false;
+        auto& sp = slot_pages_[slot];
+        if ((int)sp.size() >= need_p) return true;
+        int deficit = need_p - (int)sp.size();
+        if (deficit > free_pool_pages()) return false;
+        int need_alloc = deficit - (int)free_page_ids_.size();
+        if (need_alloc > 0) {
+            if (!alloc_new_global_pages(need_alloc)) return false;
+            fprintf(stderr, "[engine] rank %d/%d: lazily expanded Global KV pool to %zu/%d pages (%d tok, %.2f GiB)\n",
+                    rank_, world_size_, phys_pages_.size(), max_pool_pages_,
+                    (int)phys_pages_.size() * global_page_tokens_,
+                    (double)(phys_pages_.size() * global_page_bytes_) / (1024.0 * 1024.0 * 1024.0));
+        }
+        uint64_t* pt = (uint64_t*)s_global_page_table_.cpu_ptr + (size_t)slot * (size_t)MAX_GLOBAL_PAGES_PER_SLOT;
+        while ((int)sp.size() < need_p) {
+            int pid = free_page_ids_.back();
+            free_page_ids_.pop_back();
+            size_t lp = sp.size();
+            sp.push_back(pid);
+            pt[lp] = phys_pages_[pid].gpu_addr;
+            used_pool_pages_++;
+        }
+        return true;
+    }
 
     void reset_cache(int slot = 0) {
-        if (slot >= 0 && slot < (int)cached_tokens_slots_.size()) cached_tokens_slots_[slot].clear();
+        release_slot_pages(slot);
     }
 
     // Match incoming prompt tokens against a KV cache slot.
@@ -364,6 +492,12 @@ public:
 
         auto& ct = cached_tokens_slots_[slot];
         ct.resize((size_t)match);
+        trim_slot_pages(slot, match);
+        if (!ensure_slot_pages(slot, (int)prompt.size())) {
+            fprintf(stderr, "[engine] FATAL: rank %d out of Global KV pages on slot %d (need %zu tok, free %d pages)\n",
+                    rank_, slot, prompt.size(), free_pool_pages());
+            std::abort();
+        }
         int rem = (int)prompt.size() - match;
         int pos = match;
 
@@ -429,12 +563,23 @@ public:
         vb.num_reqs = N;
         bool all_greedy = true;
 
+        std::vector<int> matches((size_t)N, 0);
         for (int r = 0; r < N; ++r) {
             int sid = (int)slot_ids[r];
-            int match = compute_prefix_match_slot(sid, prompts[r]);
-            if (out_cached) out_cached[r] = match;
+            matches[r] = compute_prefix_match_slot(sid, prompts[r]);
+            if (out_cached) out_cached[r] = matches[r];
+            cached_tokens_slots_[sid].resize((size_t)matches[r]);
+            trim_slot_pages(sid, matches[r]);
+        }
+        for (int r = 0; r < N; ++r) {
+            int sid = (int)slot_ids[r];
+            if (!ensure_slot_pages(sid, (int)prompts[r].size())) {
+                fprintf(stderr, "[engine] FATAL: rank %d out of Global KV pages in prefill_batch_slots (slot %d, len %zu)\n",
+                        rank_, sid, prompts[r].size());
+                std::abort();
+            }
             auto& ct = cached_tokens_slots_[sid];
-            ct.resize((size_t)match);
+            int match = matches[r];
             int rem = (int)prompts[r].size() - match;
             for (int k = 0; k < rem; ++k) {
                 packed_toks.push_back(prompts[r][match + k]);
@@ -456,10 +601,35 @@ public:
                         const TreeMask* tree = nullptr, int slot_id = 0,
                         const BatchSlots* batch_slots = nullptr, bool greedy_topk = false,
                         const VarlenBatch* varlen = nullptr) {
-        // Route large prefill chunks through cross-layer causal double-buffered pipeline
-        if (!tree && !batch_slots && !varlen && slot_id == 0 && B >= ecfg_.pipe_prefill_min && (world_size_ > 1 || B >= 192)) {
-            forward_prefill_pipelined(token_ids, B, pos_offset, logits_tail_count);
-            return;
+        // Ensure paged Global KV entries are allocated & mapped BEFORE any GPU dispatch!
+        if (varlen) {
+            int max_tok_per_slot[16] = {0};
+            for (int b = 0; b < B; ++b) {
+                uint32_t s = varlen->row_slot[b];
+                int t = (int)varlen->row_pos[b] + 1;
+                if (s < 16u && t > max_tok_per_slot[s]) max_tok_per_slot[s] = t;
+            }
+            for (int s = 0; s < ecfg_.num_slots; ++s) {
+                if (max_tok_per_slot[s] > 0 && !ensure_slot_pages(s, max_tok_per_slot[s])) {
+                    fprintf(stderr, "[engine] FATAL: rank %d out of Global KV pages (varlen slot %d, need %d)\n",
+                            rank_, s, max_tok_per_slot[s]);
+                    std::abort();
+                }
+            }
+        } else if (batch_slots) {
+            for (int b = 0; b < B; ++b) {
+                if (!ensure_slot_pages((int)batch_slots->slot_ids[b], (int)batch_slots->slot_pos[b] + 1)) {
+                    fprintf(stderr, "[engine] FATAL: rank %d out of Global KV pages (batch slot %u, need %u)\n",
+                            rank_, batch_slots->slot_ids[b], batch_slots->slot_pos[b] + 1u);
+                    std::abort();
+                }
+            }
+        } else {
+            if (!ensure_slot_pages(slot_id, pos_offset + B)) {
+                fprintf(stderr, "[engine] FATAL: rank %d out of Global KV pages (slot %d, need %d)\n",
+                        rank_, slot_id, pos_offset + B);
+                std::abort();
+            }
         }
 
         const auto& c = weights_.cfg;
@@ -505,13 +675,16 @@ public:
         auto encode_attn_core = [&](int lid, uint64_t wo_dst_gpu) {
             const auto& lw = weights_.layers[lid];
             const bool is_local = c.is_local_layer(lid);
-            const uint32_t kv_cap = is_local ? (uint32_t)ecfg_.swa_ring_cap : (uint32_t)global_pool_tokens_;
+            const uint32_t kv_cap = is_local ? (uint32_t)ecfg_.swa_ring_cap : (uint32_t)global_page_tokens_;
+            const uint32_t g_idx = is_local ? 0u : (uint32_t)global_layer_idx_[lid];
             const uint64_t k_slot_gpu = is_local
                 ? (k_caches_[lid].gpu_addr + (uint64_t)slot_id * (uint64_t)HK * (uint64_t)kv_cap * (uint64_t)D * 2ull)
-                : (k_caches_[lid].gpu_addr + (uint64_t)slot_id * (uint64_t)global_sub_ctx_ * (uint64_t)D * 2ull);
+                : 0ull;
             const uint64_t v_slot_gpu = is_local
                 ? (v_caches_[lid].gpu_addr + (uint64_t)slot_id * (uint64_t)HK * (uint64_t)kv_cap * (uint64_t)D * 2ull)
-                : (v_caches_[lid].gpu_addr + (uint64_t)slot_id * (uint64_t)global_sub_ctx_ * (uint64_t)D * 2ull);
+                : 0ull;
+            const uint64_t slot_pt_gpu = s_global_page_table_.gpu_addr +
+                (uint64_t)slot_id * (uint64_t)MAX_GLOBAL_PAGES_PER_SLOT * sizeof(uint64_t);
 
             encode_bf16_matmul(s_x_bf16_.gpu_addr, lw.wqkv.gpu_addr, s_qkv_.gpu_addr,
                                B, (int)qkv_dim, (int)H, false, use_nax_dense, use_small_nax_dense);
@@ -520,23 +693,42 @@ public:
             float attn_scale = (1.0f / std::sqrt((float)D)) * (is_local ? 1.0f : c.global_attention_scale);
 
             if (varlen) {
-                struct {
-                    uint32_t B, HQ, HK, kv_cap, sub_ctx, window_size, is_local;
-                    float scale, rope_theta, eps;
-                    uint32_t pad0, pad1;
-                } pv{(uint32_t)B, HQ, HK, kv_cap, (uint32_t)global_sub_ctx_,
-                     (uint32_t)c.local_attention_window, is_local ? 1u : 0u,
-                     attn_scale, c.rope_theta, c.rms_norm_eps, 0u, 0u};
-                dispatch_1d(pso_qk_rope_kv_varlen_r3_,
-                            {s_qkv_.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr,
-                             s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr,
-                             s_varlen_slot_.gpu_addr, s_varlen_pos_.gpu_addr},
-                            &pv, sizeof(pv), HQ + HK, (uint32_t)B, 1, 32, 1, 1);
-                mm_enc_barrier(ctx_);
-                dispatch_1d(pso_flash_pf_varlen_gqa8_r3_,
-                            {s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr,
-                             s_attn_out_.gpu_addr, s_varlen_slot_.gpu_addr, s_varlen_pos_.gpu_addr},
-                            &pv, sizeof(pv), HK, (uint32_t)B, 1, 256, 1, 1);
+                if (is_local) {
+                    struct {
+                        uint32_t B, HQ, HK, kv_cap, sub_ctx, window_size, is_local;
+                        float scale, rope_theta, eps;
+                        uint32_t pad0, pad1;
+                    } pv{(uint32_t)B, HQ, HK, kv_cap, (uint32_t)global_page_tokens_,
+                         (uint32_t)c.local_attention_window, 1u,
+                         attn_scale, c.rope_theta, c.rms_norm_eps, 0u, 0u};
+                    dispatch_1d(pso_qk_rope_kv_varlen_r3_,
+                                {s_qkv_.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr,
+                                 s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr,
+                                 s_varlen_slot_.gpu_addr, s_varlen_pos_.gpu_addr},
+                                &pv, sizeof(pv), HQ + HK, (uint32_t)B, 1, 32, 1, 1);
+                    mm_enc_barrier(ctx_);
+                    dispatch_1d(pso_flash_pf_varlen_gqa8_r3_,
+                                {s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr,
+                                 s_attn_out_.gpu_addr, s_varlen_slot_.gpu_addr, s_varlen_pos_.gpu_addr},
+                                &pv, sizeof(pv), HK, (uint32_t)B, 1, 256, 1, 1);
+                } else {
+                    struct {
+                        uint32_t B, HQ, HK, page_tokens, page_shift, max_pages_per_slot, global_layer_idx;
+                        float scale, eps;
+                        uint32_t pad0, pad1, pad2;
+                    } pv{(uint32_t)B, HQ, HK, (uint32_t)global_page_tokens_, (uint32_t)global_page_shift_,
+                         (uint32_t)MAX_GLOBAL_PAGES_PER_SLOT, g_idx, attn_scale, c.rms_norm_eps, 0u, 0u, 0u};
+                    dispatch_1d(pso_qk_kv_varlen_paged_r3_,
+                                {s_qkv_.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr,
+                                 s_q_.gpu_addr, s_global_page_table_.gpu_addr,
+                                 s_varlen_slot_.gpu_addr, s_varlen_pos_.gpu_addr},
+                                &pv, sizeof(pv), HQ + HK, (uint32_t)B, 1, 32, 1, 1);
+                    mm_enc_barrier(ctx_);
+                    dispatch_1d(pso_flash_pf_varlen_gqa8_paged_r3_,
+                                {s_q_.gpu_addr, s_global_page_table_.gpu_addr,
+                                 s_attn_out_.gpu_addr, s_varlen_slot_.gpu_addr, s_varlen_pos_.gpu_addr},
+                                &pv, sizeof(pv), HK, (uint32_t)B, 1, 256, 1, 1);
+                }
                 mm_enc_barrier(ctx_);
             } else if (batch_slots) {
                 // Multi-slot continuous batching decode path (bit-exact identical to single-slot c1!)
@@ -546,41 +738,79 @@ public:
                     uint32_t eff = is_local ? std::min(kv_len, (uint32_t)c.local_attention_window) : kv_len;
                     if (eff > max_kv) max_kv = eff;
                 }
-                uint32_t max_sp = (max_kv > 4096u) ? 64u : 32u;
+                uint32_t max_sp = (max_kv > 131072u) ? (uint32_t)MAX_DEC_SPLITS : ((max_kv > 4096u) ? 64u : 32u);
                 uint32_t num_splits = std::max(1u, std::min(max_sp, (max_kv + 63u) / 64u));
 
-                struct {
-                    uint32_t B, HQ, HK, kv_cap, sub_ctx, window_size, is_local, num_splits;
-                    float scale, rope_theta, eps;
-                    uint32_t pad;
-                    uint32_t slot_ids[16];
-                    uint32_t slot_pos[16];
-                } ps{};
-                ps.B = (uint32_t)B; ps.HQ = HQ; ps.HK = HK;
-                ps.kv_cap = kv_cap; ps.sub_ctx = (uint32_t)global_sub_ctx_;
-                ps.window_size = (uint32_t)c.local_attention_window;
-                ps.is_local = is_local ? 1u : 0u; ps.num_splits = num_splits;
-                ps.scale = attn_scale; ps.rope_theta = c.rope_theta; ps.eps = c.rms_norm_eps;
-                for (int i = 0; i < B && i < 16; ++i) {
-                    ps.slot_ids[i] = batch_slots->slot_ids[i];
-                    ps.slot_pos[i] = batch_slots->slot_pos[i];
-                }
-                dispatch_1d(pso_qk_rope_kv_slots_r3_,
-                            {s_qkv_.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr,
-                             s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr},
-                            &ps, sizeof(ps), HQ + HK, (uint32_t)B, 1, 32, 1, 1);
-                mm_enc_barrier(ctx_);
+                if (is_local) {
+                    struct {
+                        uint32_t B, HQ, HK, kv_cap, sub_ctx, window_size, is_local, num_splits;
+                        float scale, rope_theta, eps;
+                        uint32_t pad;
+                        uint32_t slot_ids[16];
+                        uint32_t slot_pos[16];
+                    } ps{};
+                    ps.B = (uint32_t)B; ps.HQ = HQ; ps.HK = HK;
+                    ps.kv_cap = kv_cap; ps.sub_ctx = (uint32_t)global_page_tokens_;
+                    ps.window_size = (uint32_t)c.local_attention_window;
+                    ps.is_local = 1u; ps.num_splits = num_splits;
+                    ps.scale = attn_scale; ps.rope_theta = c.rope_theta; ps.eps = c.rms_norm_eps;
+                    for (int i = 0; i < B && i < 16; ++i) {
+                        ps.slot_ids[i] = batch_slots->slot_ids[i];
+                        ps.slot_pos[i] = batch_slots->slot_pos[i];
+                    }
+                    dispatch_1d(pso_qk_rope_kv_slots_r3_,
+                                {s_qkv_.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr,
+                                 s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr},
+                                &ps, sizeof(ps), HQ + HK, (uint32_t)B, 1, 32, 1, 1);
+                    mm_enc_barrier(ctx_);
 
-                if (HQ == HK * 8u) {
-                    dispatch_1d(pso_flash_dec_gqa8_slots_r3_,
-                                {s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr,
-                                 s_part_out_.gpu_addr, s_part_ml_.gpu_addr},
-                                &ps, sizeof(ps), HK, (uint32_t)B, num_splits, 256, 1, 1);
+                    if (HQ == HK * 8u) {
+                        dispatch_1d(pso_flash_dec_gqa8_slots_r3_,
+                                    {s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr,
+                                     s_part_out_.gpu_addr, s_part_ml_.gpu_addr},
+                                    &ps, sizeof(ps), HK, (uint32_t)B, num_splits, 256, 1, 1);
+                    } else {
+                        dispatch_1d(pso_flash_dec_slots_r3_,
+                                    {s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr,
+                                     s_part_out_.gpu_addr, s_part_ml_.gpu_addr},
+                                    &ps, sizeof(ps), HQ, (uint32_t)B, num_splits, 128, 1, 1);
+                    }
                 } else {
-                    dispatch_1d(pso_flash_dec_slots_r3_,
-                                {s_q_.gpu_addr, k_caches_[lid].gpu_addr, v_caches_[lid].gpu_addr,
-                                 s_part_out_.gpu_addr, s_part_ml_.gpu_addr},
-                                &ps, sizeof(ps), HQ, (uint32_t)B, num_splits, 128, 1, 1);
+                    struct {
+                        uint32_t B, HQ, HK, page_tokens, page_shift, max_pages_per_slot, global_layer_idx, num_splits;
+                        float scale, eps;
+                        uint32_t pad0, pad1;
+                        uint32_t slot_ids[16];
+                        uint32_t slot_pos[16];
+                    } ps{};
+                    ps.B = (uint32_t)B; ps.HQ = HQ; ps.HK = HK;
+                    ps.page_tokens = (uint32_t)global_page_tokens_;
+                    ps.page_shift = (uint32_t)global_page_shift_;
+                    ps.max_pages_per_slot = (uint32_t)MAX_GLOBAL_PAGES_PER_SLOT;
+                    ps.global_layer_idx = g_idx;
+                    ps.num_splits = num_splits;
+                    ps.scale = attn_scale; ps.eps = c.rms_norm_eps;
+                    for (int i = 0; i < B && i < 16; ++i) {
+                        ps.slot_ids[i] = batch_slots->slot_ids[i];
+                        ps.slot_pos[i] = batch_slots->slot_pos[i];
+                    }
+                    dispatch_1d(pso_qk_kv_slots_paged_r3_,
+                                {s_qkv_.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr,
+                                 s_q_.gpu_addr, s_global_page_table_.gpu_addr},
+                                &ps, sizeof(ps), HQ + HK, (uint32_t)B, 1, 32, 1, 1);
+                    mm_enc_barrier(ctx_);
+
+                    if (HQ == HK * 8u) {
+                        dispatch_1d(pso_flash_dec_gqa8_slots_paged_r3_,
+                                    {s_q_.gpu_addr, s_global_page_table_.gpu_addr,
+                                     s_part_out_.gpu_addr, s_part_ml_.gpu_addr},
+                                    &ps, sizeof(ps), HK, (uint32_t)B, num_splits, 256, 1, 1);
+                    } else {
+                        dispatch_1d(pso_flash_dec_slots_paged_r3_,
+                                    {s_q_.gpu_addr, s_global_page_table_.gpu_addr,
+                                     s_part_out_.gpu_addr, s_part_ml_.gpu_addr},
+                                    &ps, sizeof(ps), HQ, (uint32_t)B, num_splits, 128, 1, 1);
+                    }
                 }
                 mm_enc_barrier(ctx_);
                 struct {
@@ -592,12 +822,12 @@ public:
                             {s_part_out_.gpu_addr, s_part_ml_.gpu_addr, s_attn_out_.gpu_addr},
                             &pred, sizeof(pred), HQ, (uint32_t)B, 1, 32, 1, 1);
                 mm_enc_barrier(ctx_);
-            } else {
-                uint32_t p_min_c = (is_local && (uint32_t)(pos_offset + 1) > (uint32_t)c.local_attention_window)
+            } else if (is_local) {
+                uint32_t p_min_c = ((uint32_t)(pos_offset + 1) > (uint32_t)c.local_attention_window)
                                        ? ((uint32_t)(pos_offset + 1) - (uint32_t)c.local_attention_window)
                                        : 0u;
                 uint32_t p_max_c = (uint32_t)(pos_offset + B);
-                bool use_fp_v4 = (!tree && B >= 16) && (!is_local || (p_min_c / kv_cap) == ((p_max_c - 1u) / kv_cap));
+                bool use_fp_v4 = (!tree && B >= 16) && ((p_min_c / kv_cap) == ((p_max_c - 1u) / kv_cap));
                 {
                     struct {
                         uint32_t B, HQ, HK, pos_offset, kv_cap, is_local;
@@ -607,7 +837,7 @@ public:
                     } p{};
                     p.B = (uint32_t)B; p.HQ = HQ; p.HK = HK;
                     p.pos_offset = (uint32_t)pos_offset; p.kv_cap = kv_cap;
-                    p.is_local = is_local ? 1u : 0u;
+                    p.is_local = 1u;
                     p.rope_theta = c.rope_theta; p.eps = c.rms_norm_eps;
                     p.q_hm_layout = use_fp_v4 ? 1u : 0u;
                     if (tree) {
@@ -626,7 +856,7 @@ public:
                         uint32_t B, HQ, HK, pos_offset, kv_cap, window_size, is_local;
                         float scale;
                     } p{(uint32_t)B, HQ, HK, (uint32_t)pos_offset, kv_cap,
-                        (uint32_t)c.local_attention_window, is_local ? 1u : 0u, attn_scale};
+                        (uint32_t)c.local_attention_window, 1u, attn_scale};
                     if (use_fp_v4) {
                         dispatch_1d(pso_flash_prefill_v4_,
                                     {s_q_.gpu_addr, k_slot_gpu, v_slot_gpu, s_attn_out_.gpu_addr},
@@ -639,7 +869,7 @@ public:
                     mm_enc_barrier(ctx_);
                 } else {
                     uint32_t kv_len = (uint32_t)(pos_offset + B);
-                    uint32_t eff_kv = is_local ? std::min(kv_len, (uint32_t)c.local_attention_window + (uint32_t)B) : kv_len;
+                    uint32_t eff_kv = std::min(kv_len, (uint32_t)c.local_attention_window + (uint32_t)B);
                     uint32_t max_sp = (eff_kv > 4096u) ? 64u : 32u;
                     uint32_t num_splits = std::max(1u, std::min(max_sp, (eff_kv + 63u) / 64u));
                     struct {
@@ -652,7 +882,7 @@ public:
                     p.B = (uint32_t)B; p.HQ = HQ; p.HK = HK;
                     p.pos_offset = (uint32_t)pos_offset; p.kv_cap = kv_cap;
                     p.window_size = (uint32_t)c.local_attention_window;
-                    p.is_local = is_local ? 1u : 0u;
+                    p.is_local = 1u;
                     p.num_splits = num_splits; p.scale = attn_scale;
                     if (tree) {
                         p.is_tree = 1u;
@@ -676,6 +906,81 @@ public:
                     dispatch_1d(pso_flash_dec_red_,
                                 {s_part_out_.gpu_addr, s_part_ml_.gpu_addr, s_attn_out_.gpu_addr},
                                 &p, sizeof(p), HQ, (uint32_t)B, 1, 32, 1, 1);
+                    mm_enc_barrier(ctx_);
+                }
+            } else {
+                // Global NoPE layer over Lazy 16K-Paged Global KV Pool (up to 1,048,576 tokens!)
+                const bool use_fp_v4 = (!tree && B >= 16);
+                {
+                    struct {
+                        uint32_t B, HQ, HK, pos_offset, page_tokens, page_shift, global_layer_idx;
+                        float eps;
+                        uint32_t is_tree, q_hm_layout;
+                    } p{(uint32_t)B, HQ, HK, (uint32_t)pos_offset,
+                        (uint32_t)global_page_tokens_, (uint32_t)global_page_shift_, g_idx,
+                        c.rms_norm_eps, tree ? 1u : 0u, use_fp_v4 ? 1u : 0u};
+                    dispatch_1d(pso_qk_kv_global_paged_r3_,
+                                {s_qkv_.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr,
+                                 s_q_.gpu_addr, slot_pt_gpu},
+                                &p, sizeof(p), HQ + HK, (uint32_t)B, 1, 32, 1, 1);
+                    mm_enc_barrier(ctx_);
+                }
+
+                if (use_fp_v4) {
+                    struct {
+                        uint32_t B, HQ, HK, pos_offset, page_tokens, page_shift, global_layer_idx;
+                        float scale;
+                    } p{(uint32_t)B, HQ, HK, (uint32_t)pos_offset,
+                        (uint32_t)global_page_tokens_, (uint32_t)global_page_shift_, g_idx, attn_scale};
+                    dispatch_1d(pso_flash_pf_v4_paged_r3_,
+                                {s_q_.gpu_addr, slot_pt_gpu, s_attn_out_.gpu_addr},
+                                &p, sizeof(p), HQ, ((uint32_t)B + 63u) / 64u, 1, 256, 1, 1);
+                    mm_enc_barrier(ctx_);
+                } else {
+                    uint32_t eff_kv = (uint32_t)(pos_offset + B);
+                    uint32_t max_sp = (eff_kv > 131072u) ? (uint32_t)MAX_DEC_SPLITS : ((eff_kv > 4096u) ? 64u : 32u);
+                    uint32_t num_splits = std::max(1u, std::min(max_sp, (eff_kv + 63u) / 64u));
+                    struct {
+                        uint32_t B, HQ, HK, pos_offset, page_tokens, page_shift, global_layer_idx, num_splits;
+                        float scale;
+                        uint32_t is_tree;
+                        uint32_t tree_pos[16];
+                        uint32_t tree_anc_mask[16];
+                    } p{};
+                    p.B = (uint32_t)B; p.HQ = HQ; p.HK = HK;
+                    p.pos_offset = (uint32_t)pos_offset;
+                    p.page_tokens = (uint32_t)global_page_tokens_;
+                    p.page_shift = (uint32_t)global_page_shift_;
+                    p.global_layer_idx = g_idx;
+                    p.num_splits = num_splits;
+                    p.scale = attn_scale;
+                    if (tree) {
+                        p.is_tree = 1u;
+                        for (int i = 0; i < B && i < 16; ++i) {
+                            p.tree_pos[i] = tree->pos[i];
+                            p.tree_anc_mask[i] = tree->anc_mask[i];
+                        }
+                    }
+                    if (HQ == HK * 8u) {
+                        dispatch_1d(pso_flash_dec_gqa8_sk_paged_r3_,
+                                    {s_q_.gpu_addr, slot_pt_gpu,
+                                     s_part_out_.gpu_addr, s_part_ml_.gpu_addr},
+                                    &p, sizeof(p), HK, (uint32_t)B, num_splits, 256, 1, 1);
+                    } else {
+                        dispatch_1d(pso_flash_dec_sk_paged_r3_,
+                                    {s_q_.gpu_addr, slot_pt_gpu,
+                                     s_part_out_.gpu_addr, s_part_ml_.gpu_addr},
+                                    &p, sizeof(p), HQ, (uint32_t)B, num_splits, 128, 1, 1);
+                    }
+                    mm_enc_barrier(ctx_);
+                    struct {
+                        uint32_t B, HQ, HK, pos_offset, kv_cap, window_size, is_local, num_splits;
+                        float scale; uint32_t pad;
+                    } pred{(uint32_t)B, HQ, HK, (uint32_t)pos_offset, (uint32_t)global_page_tokens_, 0u,
+                           0u, num_splits, attn_scale, 0u};
+                    dispatch_1d(pso_flash_dec_red_,
+                                {s_part_out_.gpu_addr, s_part_ml_.gpu_addr, s_attn_out_.gpu_addr},
+                                &pred, sizeof(pred), HQ, (uint32_t)B, 1, 32, 1, 1);
                     mm_enc_barrier(ctx_);
                 }
             }
@@ -1220,13 +1525,16 @@ public:
             auto encode_attn_sub = [&](int lid, int row_off, int Bm, uint64_t wo_dst_gpu) {
                 const auto& lw = weights_.layers[lid];
                 const bool is_local = c.is_local_layer(lid);
-                const uint32_t kv_cap = is_local ? (uint32_t)ecfg_.swa_ring_cap : (uint32_t)global_pool_tokens_;
+                const uint32_t kv_cap = is_local ? (uint32_t)ecfg_.swa_ring_cap : (uint32_t)global_page_tokens_;
+                const uint32_t g_idx = is_local ? 0u : (uint32_t)global_layer_idx_[lid];
                 const uint64_t k_slot_gpu = is_local
                     ? (k_caches_[lid].gpu_addr + (uint64_t)slot_id * (uint64_t)HK * (uint64_t)kv_cap * (uint64_t)D * 2ull)
-                    : (k_caches_[lid].gpu_addr + (uint64_t)slot_id * (uint64_t)global_sub_ctx_ * (uint64_t)D * 2ull);
+                    : 0ull;
                 const uint64_t v_slot_gpu = is_local
                     ? (v_caches_[lid].gpu_addr + (uint64_t)slot_id * (uint64_t)HK * (uint64_t)kv_cap * (uint64_t)D * 2ull)
-                    : (v_caches_[lid].gpu_addr + (uint64_t)slot_id * (uint64_t)global_sub_ctx_ * (uint64_t)D * 2ull);
+                    : 0ull;
+                const uint64_t slot_pt_gpu = s_global_page_table_.gpu_addr +
+                    (uint64_t)slot_id * (uint64_t)MAX_GLOBAL_PAGES_PER_SLOT * sizeof(uint64_t);
                 const uint64_t x_sub_gpu = s_x_bf16_.gpu_addr + (uint64_t)row_off * H * 2ull;
                 const int pos_m = pos_offset + row_off;
 
@@ -1234,46 +1542,74 @@ public:
                                    Bm, (int)qkv_dim, (int)H, false, true, false);
                 mm_enc_barrier(ctx_);
 
-                uint32_t p_min_c = (is_local && (uint32_t)(pos_m + 1) > (uint32_t)c.local_attention_window)
-                                       ? ((uint32_t)(pos_m + 1) - (uint32_t)c.local_attention_window)
-                                       : 0u;
-                uint32_t p_max_c = (uint32_t)(pos_m + Bm);
-                bool use_fp_v4 = (!is_local || (p_min_c / kv_cap) == ((p_max_c - 1u) / kv_cap));
-                {
-                    struct {
-                        uint32_t B, HQ, HK, pos_offset, kv_cap, is_local;
-                        float rope_theta, eps;
-                        uint32_t is_tree, q_hm_layout;
-                        uint32_t tree_pos[16];
-                    } p{};
-                    p.B = (uint32_t)Bm; p.HQ = HQ; p.HK = HK;
-                    p.pos_offset = (uint32_t)pos_m; p.kv_cap = kv_cap;
-                    p.is_local = is_local ? 1u : 0u;
-                    p.rope_theta = c.rope_theta; p.eps = c.rms_norm_eps;
-                    p.q_hm_layout = use_fp_v4 ? 1u : 0u;
-                    dispatch_1d(pso_qk_rope_kv_,
-                                {s_qkv_.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr,
-                                 s_q_.gpu_addr, k_slot_gpu, v_slot_gpu},
-                                &p, sizeof(p), HQ + HK, (uint32_t)Bm, 1, 32, 1, 1);
-                    mm_enc_barrier(ctx_);
-                }
-                {
-                    float attn_scale = (1.0f / std::sqrt((float)D)) * (is_local ? 1.0f : c.global_attention_scale);
-                    struct {
-                        uint32_t B, HQ, HK, pos_offset, kv_cap, window_size, is_local;
-                        float scale;
-                    } p{(uint32_t)Bm, HQ, HK, (uint32_t)pos_m, kv_cap,
-                        (uint32_t)c.local_attention_window, is_local ? 1u : 0u, attn_scale};
-                    if (use_fp_v4) {
-                        dispatch_1d(pso_flash_prefill_v4_,
-                                    {s_q_.gpu_addr, k_slot_gpu, v_slot_gpu, s_attn_out_.gpu_addr},
-                                    &p, sizeof(p), HQ, ((uint32_t)Bm + 63u) / 64u, 1, 256, 1, 1);
-                    } else {
-                        dispatch_1d(pso_flash_prefill_,
-                                    {s_q_.gpu_addr, k_slot_gpu, v_slot_gpu, s_attn_out_.gpu_addr},
-                                    &p, sizeof(p), ((uint32_t)Bm + 31u) / 32u, HQ, 1, 128, 1, 1);
+                float attn_scale = (1.0f / std::sqrt((float)D)) * (is_local ? 1.0f : c.global_attention_scale);
+                if (is_local) {
+                    uint32_t p_min_c = ((uint32_t)(pos_m + 1) > (uint32_t)c.local_attention_window)
+                                           ? ((uint32_t)(pos_m + 1) - (uint32_t)c.local_attention_window)
+                                           : 0u;
+                    uint32_t p_max_c = (uint32_t)(pos_m + Bm);
+                    bool use_fp_v4 = ((p_min_c / kv_cap) == ((p_max_c - 1u) / kv_cap));
+                    {
+                        struct {
+                            uint32_t B, HQ, HK, pos_offset, kv_cap, is_local;
+                            float rope_theta, eps;
+                            uint32_t is_tree, q_hm_layout;
+                            uint32_t tree_pos[16];
+                        } p{};
+                        p.B = (uint32_t)Bm; p.HQ = HQ; p.HK = HK;
+                        p.pos_offset = (uint32_t)pos_m; p.kv_cap = kv_cap;
+                        p.is_local = 1u;
+                        p.rope_theta = c.rope_theta; p.eps = c.rms_norm_eps;
+                        p.q_hm_layout = use_fp_v4 ? 1u : 0u;
+                        dispatch_1d(pso_qk_rope_kv_,
+                                    {s_qkv_.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr,
+                                     s_q_.gpu_addr, k_slot_gpu, v_slot_gpu},
+                                    &p, sizeof(p), HQ + HK, (uint32_t)Bm, 1, 32, 1, 1);
+                        mm_enc_barrier(ctx_);
                     }
-                    mm_enc_barrier(ctx_);
+                    {
+                        struct {
+                            uint32_t B, HQ, HK, pos_offset, kv_cap, window_size, is_local;
+                            float scale;
+                        } p{(uint32_t)Bm, HQ, HK, (uint32_t)pos_m, kv_cap,
+                            (uint32_t)c.local_attention_window, 1u, attn_scale};
+                        if (use_fp_v4) {
+                            dispatch_1d(pso_flash_prefill_v4_,
+                                        {s_q_.gpu_addr, k_slot_gpu, v_slot_gpu, s_attn_out_.gpu_addr},
+                                        &p, sizeof(p), HQ, ((uint32_t)Bm + 63u) / 64u, 1, 256, 1, 1);
+                        } else {
+                            dispatch_1d(pso_flash_prefill_,
+                                        {s_q_.gpu_addr, k_slot_gpu, v_slot_gpu, s_attn_out_.gpu_addr},
+                                        &p, sizeof(p), ((uint32_t)Bm + 31u) / 32u, HQ, 1, 128, 1, 1);
+                        }
+                        mm_enc_barrier(ctx_);
+                    }
+                } else {
+                    {
+                        struct {
+                            uint32_t B, HQ, HK, pos_offset, page_tokens, page_shift, global_layer_idx;
+                            float eps;
+                            uint32_t is_tree, q_hm_layout;
+                        } p{(uint32_t)Bm, HQ, HK, (uint32_t)pos_m,
+                            (uint32_t)global_page_tokens_, (uint32_t)global_page_shift_, g_idx,
+                            c.rms_norm_eps, 0u, 1u};
+                        dispatch_1d(pso_qk_kv_global_paged_r3_,
+                                    {s_qkv_.gpu_addr, lw.q_norm.gpu_addr, lw.k_norm.gpu_addr,
+                                     s_q_.gpu_addr, slot_pt_gpu},
+                                    &p, sizeof(p), HQ + HK, (uint32_t)Bm, 1, 32, 1, 1);
+                        mm_enc_barrier(ctx_);
+                    }
+                    {
+                        struct {
+                            uint32_t B, HQ, HK, pos_offset, page_tokens, page_shift, global_layer_idx;
+                            float scale;
+                        } p{(uint32_t)Bm, HQ, HK, (uint32_t)pos_m,
+                            (uint32_t)global_page_tokens_, (uint32_t)global_page_shift_, g_idx, attn_scale};
+                        dispatch_1d(pso_flash_pf_v4_paged_r3_,
+                                    {s_q_.gpu_addr, slot_pt_gpu, s_attn_out_.gpu_addr},
+                                    &p, sizeof(p), HQ, ((uint32_t)Bm + 63u) / 64u, 1, 256, 1, 1);
+                        mm_enc_barrier(ctx_);
+                    }
                 }
                 encode_bf16_matmul(s_attn_out_.gpu_addr, lw.wo.gpu_addr, wo_dst_gpu,
                                    Bm, (int)H, (int)(HQ * D), false, true, false);
@@ -1962,6 +2298,21 @@ public:
             dispatch_1d(pso_kv_compact_, {s_kv_ptrs_.gpu_addr}, &pk, sizeof(pk),
                         (uint32_t)c.num_hidden_layers, (uint32_t)weights_.hk_local, 1, 128, 1, 1);
         }
+        if (num_global_layers_ > 0) {
+            struct {
+                uint32_t num_global_layers, HK, pos_offset, n_commit, page_tokens, page_shift, pad0, pad1;
+                uint32_t win_idx[16];
+            } pg{};
+            pg.num_global_layers = (uint32_t)num_global_layers_;
+            pg.HK = (uint32_t)weights_.hk_local;
+            pg.pos_offset = (uint32_t)pos_offset;
+            pg.n_commit = (uint32_t)n_commit;
+            pg.page_tokens = (uint32_t)global_page_tokens_;
+            pg.page_shift = (uint32_t)global_page_shift_;
+            for (int k = 0; k < n_commit && k < 16; ++k) pg.win_idx[k] = win_idx[k];
+            dispatch_1d(pso_kv_compact_global_paged_r3_, {s_global_page_table_.gpu_addr}, &pg, sizeof(pg),
+                        (uint32_t)num_global_layers_, (uint32_t)weights_.hk_local, 1, 128, 1, 1);
+        }
         if (ecfg_.capture_aux) {
             struct {
                 uint32_t H, n_commit, p0, p1;
@@ -1982,7 +2333,10 @@ public:
     const LocalTopKOutput* topk_local_ptr() const { return (const LocalTopKOutput*)s_topk_local_.cpu_ptr; }
     uint64_t aux_concat_gpu() const { return s_aux_buf_.gpu_addr; }
     const std::vector<uint32_t>& cached_tokens(int slot = 0) const { return cached_tokens_slots_[slot]; }
-    void truncate_prefix(int match, int slot = 0) { cached_tokens_slots_[slot].resize((size_t)match); }
+    void truncate_prefix(int match, int slot = 0) {
+        cached_tokens_slots_[slot].resize((size_t)match);
+        trim_slot_pages(slot, match);
+    }
     void append_cached_tokens(const uint32_t* toks, int n, int slot = 0) {
         auto& ct = cached_tokens_slots_[slot];
         for (int i = 0; i < n; ++i) ct.push_back(toks[i]);
@@ -2751,12 +3105,65 @@ private:
         }
     }
 
+    bool alloc_new_global_pages(int count) {
+        if (count <= 0 || num_global_layers_ <= 0) return true;
+        if ((int)phys_pages_.size() + count > max_pool_pages_) return false;
+        std::vector<MMBuffer*> new_bufs;
+        new_bufs.reserve((size_t)count);
+        for (int i = 0; i < count; ++i) {
+            MMBuffer* b = mm_buf_alloc(ctx_, global_page_bytes_);
+            if (!b) {
+                fprintf(stderr, "[engine] FATAL: mm_buf_alloc(%.1f MiB) failed for Global KV page %zu/%d\n",
+                        (double)global_page_bytes_ / (1024.0 * 1024.0), phys_pages_.size(), max_pool_pages_);
+                for (MMBuffer* nb : new_bufs) mm_buf_free(ctx_, nb);
+                return false;
+            }
+            new_bufs.push_back(b);
+        }
+        mm_residency_commit(ctx_);
+
+        // UltraFusion dual-die GPU first-touch on every newly allocated 512 MiB Global KV page!
+        if (pso_first_touch_) {
+            MMArgTable* ft_at = mm_argtable_create(ctx_, 4);
+            struct FirstTouchParams {
+                uint64_t num_u64;
+                uint32_t num_pages;
+                uint32_t num_tgs;
+            };
+            uint64_t num_u64 = global_page_bytes_ / 8ull;
+            uint32_t num_vm_pages = (uint32_t)((global_page_bytes_ + 16383ull) / 16384ull);
+            uint32_t num_tgs = (num_vm_pages + 255u) / 256u;
+            FirstTouchParams ftp{num_u64, num_vm_pages, num_tgs};
+            mm_cmd_set_bank(ctx_, 0);
+            for (MMBuffer* b : new_bufs) {
+                mm_cmd_begin(ctx_);
+                mm_enc_begin(ctx_);
+                mm_enc_set_pipeline(ctx_, pso_first_touch_);
+                uint64_t p_addr = mm_push_constants(ctx_, &ftp, sizeof(ftp));
+                mm_argtable_set_addr(ft_at, 0, mm_buf_gpu_addr(b));
+                mm_argtable_set_addr(ft_at, 1, p_addr);
+                mm_enc_set_argtable(ctx_, ft_at);
+                mm_enc_dispatch_tg(ctx_, num_tgs, 1, 1, 256, 1, 1);
+                mm_enc_end(ctx_);
+                mm_cmd_submit_and_wait(ctx_, nullptr);
+            }
+            mm_argtable_destroy(ft_at);
+        }
+
+        int base_id = (int)phys_pages_.size();
+        for (int i = 0; i < count; ++i) {
+            phys_pages_.push_back(PhysKvPage{new_bufs[i], mm_buf_gpu_addr(new_bufs[i])});
+        }
+        for (int i = count - 1; i >= 0; --i) {
+            free_page_ids_.push_back(base_id + i);
+        }
+        return true;
+    }
+
     void alloc_kv_and_scratch() {
         const auto& c = weights_.cfg;
         size_t Bmax = (size_t)ecfg_.chunk_size;
-        size_t Bgpu = (ecfg_.pipe_prefill_min <= ecfg_.chunk_size && Bmax >= 512)
-                          ? std::max<size_t>(256, (Bmax + 1) / 2)
-                          : Bmax;
+        size_t Bgpu = Bmax;
         size_t H = (size_t)c.hidden_size;
         size_t D = (size_t)c.head_dim;
         size_t HQ = (size_t)weights_.hq_local;
@@ -2769,29 +3176,50 @@ private:
         size_t Id_loc = (size_t)(c.first_dense_intermediate_size / world_size_);
 
         size_t n_slots = (size_t)std::max(1, std::min(16, ecfg_.num_slots));
-        // Move 37 Elastic Contiguous Global KV Pool:
-        // When serving with n_slots > 1 (e.g. 16), pool = max(max_ctx, n_slots * 16384) = 262,144 tokens
-        // -> 8.00 GiB total Global KV (HALF of R2's 16.0 GiB!), supporting c1 @ 128K (span=8),
-        // c4 @ 64K (span=4), c8 @ 32K (span=2), and c16 @ 16K (span=1)!
-        if (n_slots > 1) {
-            global_sub_ctx_ = 16384;
-            global_pool_tokens_ = std::max(ecfg_.max_ctx, (int)n_slots * global_sub_ctx_);
-        } else {
-            global_sub_ctx_ = ecfg_.max_ctx;
-            global_pool_tokens_ = ecfg_.max_ctx;
-        }
-        k_caches_.resize(c.num_hidden_layers);
-        v_caches_.resize(c.num_hidden_layers);
+
+        // Build global layer index map + configure Lazy 16K-Paged Global KV Pool!
+        global_layer_idx_.assign((size_t)c.num_hidden_layers, -1);
+        num_global_layers_ = 0;
         for (int lid = 0; lid < c.num_hidden_layers; ++lid) {
-            size_t kv_bytes;
-            if (c.is_local_layer(lid)) {
-                kv_bytes = n_slots * HK * (size_t)ecfg_.swa_ring_cap * D * 2;
-            } else {
-                kv_bytes = HK * (size_t)global_pool_tokens_ * D * 2;
+            if (!c.is_local_layer(lid)) {
+                global_layer_idx_[lid] = num_global_layers_++;
             }
-            k_caches_[lid] = kv_arena_->alloc(kv_bytes);
-            v_caches_[lid] = kv_arena_->alloc(kv_bytes);
         }
+        int ptok = 64, psh = 6;
+        if (ecfg_.max_ctx >= 16384) {
+            ptok = 16384; psh = 14;
+        } else {
+            while (ptok * MAX_GLOBAL_PAGES_PER_SLOT < ecfg_.max_ctx && ptok < 16384) {
+                ptok <<= 1; psh += 1;
+            }
+        }
+        global_page_tokens_ = ptok;
+        global_page_shift_  = psh;
+        global_sub_ctx_     = ptok;
+        int max_ctx_pages = (ecfg_.max_ctx + ptok - 1) / ptok;
+        if (max_ctx_pages > MAX_GLOBAL_PAGES_PER_SLOT) {
+            max_ctx_pages = MAX_GLOBAL_PAGES_PER_SLOT;
+            ecfg_.max_ctx = max_ctx_pages * ptok;
+        }
+        max_pool_pages_ = std::max(max_ctx_pages, (int)n_slots);
+        if (const char* mp = std::getenv("ERGO_MAX_KV_PAGES")) {
+            int v = std::atoi(mp);
+            if (v >= 1) max_pool_pages_ = std::min(128, std::max(max_ctx_pages, v));
+        }
+        global_pool_tokens_ = max_pool_pages_ * ptok;
+        global_page_bytes_  = (size_t)num_global_layers_ * 2ull * HK * (size_t)ptok * D * 2ull;
+
+        // Allocate fixed local SWA-512 ring KV caches ONLY (global layers use lazy 512 MiB paged buffers!)
+        k_caches_.assign((size_t)c.num_hidden_layers, Slice{});
+        v_caches_.assign((size_t)c.num_hidden_layers, Slice{});
+        for (int lid = 0; lid < c.num_hidden_layers; ++lid) {
+            if (c.is_local_layer(lid)) {
+                size_t kv_bytes = n_slots * HK * (size_t)ecfg_.swa_ring_cap * D * 2;
+                k_caches_[lid] = kv_arena_->alloc(kv_bytes);
+                v_caches_[lid] = kv_arena_->alloc(kv_bytes);
+            }
+        }
+        s_global_page_table_ = kv_arena_->alloc(16ull * (size_t)MAX_GLOBAL_PAGES_PER_SLOT * sizeof(uint64_t));
 
         // Persistent per-token scratch (full Bmax) + Zero-RSS Pool A/B Aliasing for disjoint Attn/FFN lifetimes!
         auto sub_slice = [](const Slice& base, size_t off, size_t sz) -> Slice {
@@ -2844,8 +3272,8 @@ private:
                                    ? std::max((size_t)ecfg_.max_decode_batch, (size_t)64)
                                    : Bmax;
         s_moe_pair_f32_  = kv_arena_->alloc(moe_pair_rows * H * 4 * 2);
-        s_part_out_      = kv_arena_->alloc((size_t)ecfg_.max_decode_batch * HQ * 64 * D * 4);
-        s_part_ml_       = kv_arena_->alloc((size_t)ecfg_.max_decode_batch * HQ * 64 * 2 * 4);
+        s_part_out_      = kv_arena_->alloc((size_t)ecfg_.max_decode_batch * HQ * (size_t)MAX_DEC_SPLITS * D * 4);
+        s_part_ml_       = kv_arena_->alloc((size_t)ecfg_.max_decode_batch * HQ * (size_t)MAX_DEC_SPLITS * 2 * 4);
         // Logits buffer: up to max_decode_batch rows (or Bmax for KLD if <= chunk_size)
         size_t max_logits_rows = std::max((size_t)ecfg_.max_decode_batch, (size_t)64);
         s_logits_local_  = kv_arena_->alloc(max_logits_rows * (size_t)weights_.v_local * 4);
@@ -2856,6 +3284,11 @@ private:
         s_varlen_slot_   = kv_arena_->alloc(Bmax * sizeof(uint32_t));
         s_varlen_pos_    = kv_arena_->alloc(Bmax * sizeof(uint32_t));
     }
+
+    struct PhysKvPage {
+        MMBuffer* buf = nullptr;
+        uint64_t gpu_addr = 0;
+    };
 
     EngineConfig ecfg_;
     int rank_ = 0;
@@ -2876,8 +3309,18 @@ private:
     bool db_prefill_enabled_ = true;
     bool r3_seg128_enabled_ = false;
     bool r3_dec_enabled_ = true;
-    int global_sub_ctx_ = 65536;
-    int global_pool_tokens_ = 65536;
+    int global_sub_ctx_ = 16384;
+    int global_pool_tokens_ = 1048576;
+    int global_page_tokens_ = 16384;
+    int global_page_shift_ = 14;
+    int num_global_layers_ = 0;
+    int max_pool_pages_ = 64;
+    int used_pool_pages_ = 0;
+    size_t global_page_bytes_ = 0;
+    std::vector<int> global_layer_idx_;
+    std::vector<PhysKvPage> phys_pages_;
+    std::vector<int> free_page_ids_;
+    std::vector<std::vector<int>> slot_pages_;
 
     MetalArena* weight_arena_ = nullptr;
     MetalArena* kv_arena_ = nullptr;
@@ -2892,6 +3335,7 @@ private:
     std::vector<MoeProbeSample> moe_probe_samples_;
 
     std::vector<Slice> k_caches_, v_caches_;
+    Slice s_global_page_table_;
     Slice s_tok_ids_, s_h_res_, s_x_bf16_, s_qkv_, s_q_, s_attn_out_, s_branch_bf16_;
     Slice s_dense_mid_, s_sh_mid_, s_router_logits_, s_local_eid_, s_topk_w_;
     Slice s_b1_eid_, s_b1_w_, s_b1_num_, s_ep_offsets_, s_ep_sorted_, s_ep_work_tiles_, s_indirect_up_, s_indirect_dn_;
@@ -2970,6 +3414,16 @@ private:
     MMPipeline* pso_qk_rope_kv_varlen_r3_ = nullptr;
     MMPipeline* pso_flash_pf_varlen_gqa8_r3_ = nullptr;
     MMPipeline* pso_gather_rows_bf16_r3_ = nullptr;
+    MMPipeline* pso_qk_kv_global_paged_r3_ = nullptr;
+    MMPipeline* pso_flash_pf_v4_paged_r3_ = nullptr;
+    MMPipeline* pso_flash_dec_gqa8_sk_paged_r3_ = nullptr;
+    MMPipeline* pso_flash_dec_sk_paged_r3_ = nullptr;
+    MMPipeline* pso_qk_kv_slots_paged_r3_ = nullptr;
+    MMPipeline* pso_flash_dec_gqa8_slots_paged_r3_ = nullptr;
+    MMPipeline* pso_flash_dec_slots_paged_r3_ = nullptr;
+    MMPipeline* pso_qk_kv_varlen_paged_r3_ = nullptr;
+    MMPipeline* pso_flash_pf_varlen_gqa8_paged_r3_ = nullptr;
+    MMPipeline* pso_kv_compact_global_paged_r3_ = nullptr;
 };
 
 } // namespace ergo

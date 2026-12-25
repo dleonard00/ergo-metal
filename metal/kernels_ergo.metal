@@ -419,10 +419,8 @@ kernel void qk_norm_rope_kv_write(
     uint slot_pos = p.pos_offset + b;
     uint rope_pos = (p.is_tree != 0u) ? p.tree_pos[b] : slot_pos;
     if (p.is_local != 0u) {
-        float freq0 = 1.0f / metal::precise::pow(p.rope_theta, (float)i0 * (1.0f / 128.0f));
-        float freq1 = 1.0f / metal::precise::pow(p.rope_theta, (float)i1 * (1.0f / 128.0f));
-        float ang0 = (float)rope_pos * freq0;
-        float ang1 = (float)rope_pos * freq1;
+        float ang0 = rope_angle_d128(rope_pos, lane, p.rope_theta);
+        float ang1 = rope_angle_d128(rope_pos, lane + 32u, p.rope_theta);
         float c0 = metal::precise::cos(ang0), s0 = metal::precise::sin(ang0);
         float c1 = metal::precise::cos(ang1), s1 = metal::precise::sin(ang1);
         float ra0 = a0 * c0 - a1 * s0;
@@ -1980,6 +1978,7 @@ kernel void kv_compact_winning_path(
     uint cap = is_local ? p.swa_cap : p.global_cap;
     device bfloat* kc = layers[l].k;
     device bfloat* vc = layers[l].v;
+    if (!kc || !vc) return;
     uint64_t kh_base = (uint64_t)kh * (uint64_t)cap * 128ull;
 
     for (uint k = 0u; k < p.n_commit; ++k) {

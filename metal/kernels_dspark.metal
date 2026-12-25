@@ -134,8 +134,8 @@ kernel void dspark_ctx_kv_norm_rope_write(
     hi1 = (float)(bfloat)(hi1 * inv_rms * (float)k_norm_w[i1 + 64u]);
 
     uint pos = p.pos_offset + b;
-    float ang0 = (float)pos / metal::precise::pow(p.rope_theta, (float)(2u * i0) * (1.0f / 128.0f));
-    float ang1 = (float)pos / metal::precise::pow(p.rope_theta, (float)(2u * i1) * (1.0f / 128.0f));
+    float ang0 = rope_angle_d128(pos, i0, p.rope_theta);
+    float ang1 = rope_angle_d128(pos, i1, p.rope_theta);
     float c0 = metal::precise::cos(ang0), s0 = metal::precise::sin(ang0);
     float c1 = metal::precise::cos(ang1), s1 = metal::precise::sin(ang1);
 
@@ -194,8 +194,8 @@ kernel void dspark_qk_norm_neox_rope_blk(
     hi1 = (float)(bfloat)(hi1 * inv_rms * (float)nw[i1 + 64u]);
 
     uint pos = p.pos_offset + b;
-    float ang0 = (float)pos / metal::precise::pow(p.rope_theta, (float)(2u * i0) * (1.0f / 128.0f));
-    float ang1 = (float)pos / metal::precise::pow(p.rope_theta, (float)(2u * i1) * (1.0f / 128.0f));
+    float ang0 = rope_angle_d128(pos, i0, p.rope_theta);
+    float ang1 = rope_angle_d128(pos, i1, p.rope_theta);
     float c0 = metal::precise::cos(ang0), s0 = metal::precise::sin(ang0);
     float c1 = metal::precise::cos(ang1), s1 = metal::precise::sin(ang1);
 

@@ -24,7 +24,7 @@ EP_REP="${ERGO_EP_REP:-24}"
 HOT_EXPERTS="${ERGO_HOT_EXPERTS:-$D/configs/hot_experts_ergo.json}"
 CHUNK_SIZE="${ERGO_CHUNK:-4096}"
 SLOTS="${ERGO_SLOTS:-16}"
-CTX="${ERGO_CTX:-131072}"
+CTX="${ERGO_CTX:-1048576}"
 DRAFT_LM_Q4="${ERGO_DRAFT_LM_Q4:-1}"
 PORT="${PORT:-${ERGO_METAL_PORT:-8092}}"
 RDMA_PORT="${RDMA_PORT:-${ERGO_RDMA_PORT:-52559}}"
@@ -70,7 +70,7 @@ do_build() {
 do_sync() {
   resolve_peer_paths
   ssh -o ConnectTimeout=5 "$TOPS" "mkdir -p '$PEER_ROOT'"
-  rsync -a --exclude logs --exclude .git --exclude .DS_Store ./ "$TOPS:$PEER_ROOT/"
+  rsync -a --exclude logs --exclude .git --exclude .DS_Store --exclude '*.baseline' ./ "$TOPS:$PEER_ROOT/"
 }
 
 do_stop() {
@@ -134,7 +134,7 @@ do_start() {
     ep_str="--ep-rep $EP_REP --hot-experts '$PEER_HOT_EXPERTS'"
   fi
   local peer_env=""
-  for ev in ERGO_RDMA_STREAM ERGO_PIPE_CB ERGO_SPIN_WAIT_MS ERGO_RUNTIME_METAL ERGO_SPLIT_BANKS ERGO_KA_MS ERGO_SK4_BN32 ERGO_LOCAL_DRAFT ERGO_WARM_LAYERS ERGO_PLD ERGO_PREFILL_EP_BAL ERGO_DB_PREFILL ERGO_R3_SEG128 ERGO_R3_DEC; do
+  for ev in ERGO_RDMA_STREAM ERGO_PIPE_CB ERGO_SPIN_WAIT_MS ERGO_RUNTIME_METAL ERGO_SPLIT_BANKS ERGO_KA_MS ERGO_SK4_BN32 ERGO_LOCAL_DRAFT ERGO_WARM_LAYERS ERGO_PLD ERGO_PREFILL_EP_BAL ERGO_DB_PREFILL ERGO_R3_SEG128 ERGO_R3_DEC ERGO_WARM_KV_PAGES ERGO_MAX_KV_PAGES; do
     if [[ -n "${!ev:-}" ]]; then
       peer_env+="$ev='${!ev}' "
     fi
@@ -194,9 +194,11 @@ Environment Variables:
   RANK0_IP / ERGO_PEER_IP          Rank 0 TB5 Bridge IPv4 (default: 192.168.0.1)
   RDMA_DEV0..3 / ERGO_RDMA_DEV0..3 RDMA devices (default: rdma_en13, rdma_en4, rdma_en3, rdma_en2)
   ERGO_SPEC_K / ERGO_SPEC_CONF     Speculative width & adaptive confidence threshold (default: 8 / 0.25)
-  ERGO_SPEC_TREE / ERGO_SPEC_TREE_THRESH  Markov tree nodes & threshold (default: 12 / 0.08)
-  ERGO_EP_REP / ERGO_HOT_EXPERTS   Replicated hot experts count & JSON table (default: 4)
-  ERGO_CHUNK / ERGO_DRAFT_LM_Q4    Prefill chunk size (default: 3072) & Q4 draft LM head (default: 1)
+  ERGO_SPEC_TREE / ERGO_SPEC_TREE_THRESH  Markov tree nodes & threshold (default: 12 / 0.10)
+  ERGO_EP_REP / ERGO_HOT_EXPERTS   Replicated hot experts count & JSON table (default: 24)
+  ERGO_CTX / ERGO_SLOTS            Max context length (default: 1048576) & concurrent slots (default: 16)
+  ERGO_WARM_KV_PAGES / ERGO_MAX_KV_PAGES  Pre-allocated warm 16K KV pages (default: slots=16 -> 8 GiB) & max pool pages (default: 64 -> 32 GiB)
+  ERGO_CHUNK / ERGO_DRAFT_LM_Q4    Prefill chunk size (default: 4096) & Q4 draft LM head (default: 1)
   SKIP_CONFLICT_CHECK              Set to 1 to skip external GPU conflict check
 EOF
 }
@@ -257,7 +259,7 @@ bench|spec-bench|stage0-probe|calibrate-hot-experts)
   p0=$!
   sleep 0.5
   local_peer_env=""
-  for ev in ERGO_RDMA_STREAM ERGO_PIPE_CB ERGO_SPIN_WAIT_MS ERGO_RUNTIME_METAL ERGO_SPLIT_BANKS ERGO_KA_MS ERGO_SK4_BN32 ERGO_LOCAL_DRAFT ERGO_WARM_LAYERS ERGO_PLD ERGO_PREFILL_EP_BAL; do
+  for ev in ERGO_RDMA_STREAM ERGO_PIPE_CB ERGO_SPIN_WAIT_MS ERGO_RUNTIME_METAL ERGO_SPLIT_BANKS ERGO_KA_MS ERGO_SK4_BN32 ERGO_LOCAL_DRAFT ERGO_WARM_LAYERS ERGO_PLD ERGO_PREFILL_EP_BAL ERGO_WARM_KV_PAGES ERGO_MAX_KV_PAGES; do
     if [[ -n "${!ev:-}" ]]; then
       local_peer_env+="$ev='${!ev}' "
     fi
